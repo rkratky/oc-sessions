@@ -134,10 +134,20 @@ def build_fixture(root):
         s = f"ses_G{i:02d}pad"
         sess(s, MODEL, f"pad {i}")
         msg(s, 1, "idle", now - i * 1000)
-    # stale cut-off turn: last turn-relevant row is 'assistant', never idle
+    # stale cut-off turn: last turn-relevant row is 'assistant', never idle;
+    # unclaimed (time_suspended NULL) -> abandoned
     sess("ses_H6cut", MODEL, "stale cut-off fixture")
     msg("ses_H6cut", 1, "user", now - 400000)
     msg("ses_H6cut", 2, "assistant", now - 390000)
+    # same shape but CLAIMED (time_suspended set): opencode will auto-resume
+    # it at the next service restart -> stays busy?
+    sess("ses_I7clm", MODEL, "claimed stalled fixture")
+    msg("ses_I7clm", 1, "user", now - 410000)
+    msg("ses_I7clm", 2, "assistant", now - 400000)
+    con.execute(
+        "UPDATE session_v2 SET time_suspended = ? WHERE id = ?",
+        (now - 410000, "ses_I7clm"),
+    )
 
     con.commit()
     con.close()
@@ -169,6 +179,15 @@ ESC = re.compile(rb"\x1b\[[0-9;?]*[a-zA-Z]|\x1b[()][A-Z0-9]|\x1b[=>]")
 def plain(out):
     """Best-effort strip of terminal escape sequences for substring asserts."""
     return ESC.sub(b"", out)
+
+
+def repaint(master, proc, rows=31, cols=100):
+    """Resize the pty and deliver SIGWINCH directly (the harness runs the
+    app with setsid, so the tty will not deliver it): ncurses then rewrites
+    every line whole and full status strings appear contiguously."""
+    fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+    if proc.poll() is None:
+        os.kill(proc.pid, signal.SIGWINCH)
 
 
 def run_pty(args, keys, root, extra_env=None, rows=30, cols=100, settle=0.7, final=0.9):
@@ -207,13 +226,13 @@ def run_pty(args, keys, root, extra_env=None, rows=30, cols=100, settle=0.7, fin
             if isinstance(item, (int, float)):
                 pump(float(item))
             elif callable(item):
-                item()
+                item(master, p)  # may resize + deliver SIGWINCH
                 pump(0.3)
             else:
                 os.write(master, item)
                 pump(0.3)
         pump(final)
-        alive = p.poll() is None
+        alive = p.poll() is None  # captured BEFORE any termination
         if alive:
             p.send_signal(signal.SIGTERM)
             try:
@@ -223,7 +242,7 @@ def run_pty(args, keys, root, extra_env=None, rows=30, cols=100, settle=0.7, fin
                 p.wait(2)
     finally:
         os.close(master)
-    return bytes(buf), p.poll() is not None, p.returncode
+    return bytes(buf), alive, p.returncode
 
 
 class FixtureTest(unittest.TestCase):
@@ -266,10 +285,30 @@ class TestPureFunctions(FixtureTest):
 
     def test_state_of_turn_rows(self):
         now = time.time() * 1000
-        self.assertEqual(mod.state_of(None, None, now), "new")
-        self.assertEqual(mod.state_of("idle", now - 1000, now), "idle")
-        self.assertEqual(mod.state_of("assistant", now - 1000, now), "BUSY")
-        self.assertEqual(mod.state_of("user", now - 400000, now), "busy?")
+        self.assertEqual(mod.state_of(None, None, now, False), "new")
+        self.assertEqual(mod.state_of("idle", now - 1000, now, False), "idle")
+        self.assertEqual(mod.state_of("assistant", now - 1000, now, False), "BUSY")
+        self.assertEqual(mod.state_of("user", now - 400000, now, True), "busy?")
+        self.assertEqual(mod.state_of("user", now - 400000, now, False), "abandoned")
+        self.assertEqual(mod.state_of(None, None, now, True), "busy?")
+
+    def test_run_action_returns_tuple(self):
+        # regression: a mis-spliced helper once left run_action returning
+        # None on success, crashing every action call site after the API
+        # call had already fired
+        saved_path, saved_log = os.environ["PATH"], os.environ.get("OC_STUB_LOG")
+        os.environ["PATH"] = os.path.join(self.root, "bin") + os.pathsep + saved_path
+        os.environ["OC_STUB_LOG"] = self.stub_log
+        try:
+            ok, msg = mod.run_action("delete", "ses_x")
+        finally:
+            os.environ["PATH"] = saved_path
+            if saved_log is None:
+                os.environ.pop("OC_STUB_LOG", None)
+            else:
+                os.environ["OC_STUB_LOG"] = saved_log
+        self.assertTrue(ok)
+        self.assertIn("ses_x", msg)
 
     def test_model_str_variant(self):
         self.assertEqual(mod.model_str(MODEL), "openrouter/z-ai/glm-5.3-flash#default")
@@ -313,11 +352,13 @@ class TestFetch(FixtureTest):
         _, rows, more = self.rows_by_sid(None, True, 1000)
         self.assertEqual(more, 0)
 
-    def test_stale_cutoff_is_busy_question(self):
-        # characterization: a turn that ends mid-'assistant' without an
-        # 'idle' row is honestly labelled busy? after the 5-minute window
+    def test_stale_claimed_vs_abandoned(self):
+        # a stalled turn with a live claim will be auto-resumed by opencode
+        # at the next service restart (busy?); without a claim nothing will
+        # ever finish it (abandoned)
         by_sid, _, _ = self.rows_by_sid(None, True, 100)
-        self.assertEqual(by_sid["ses_H6cut"]["state"], "busy?")
+        self.assertEqual(by_sid["ses_H6cut"]["state"], "abandoned")
+        self.assertEqual(by_sid["ses_I7clm"]["state"], "busy?")
 
     def test_missing_db_one_shot_clean_error(self):
         # one-shot mode must still exit with a clean message when the DB
@@ -348,7 +389,7 @@ class TestFetch(FixtureTest):
             [
                 "ses_B1busy",
                 "ses_D3nomo",
-                "ses_H6cut",  # live bucket
+                "ses_I7clm",  # live bucket: BUSY/busy? (claimed stall)
                 "ses_E4nomsg",
                 "ses_G05pad",
                 "ses_G06pad",
@@ -360,6 +401,7 @@ class TestFetch(FixtureTest):
                 "ses_G12pad",
                 "ses_A0idle",
                 "ses_C2msw",
+                "ses_H6cut",  # abandoned: dates with the rest, not live
                 "ses_F5old",
             ],
         )
@@ -430,15 +472,20 @@ class TestTable(FixtureTest):
         self.assertTrue(len(lines[-2]) > 10 and lines[-2].strip("-") == "")
 
     def test_style_tokens(self):
-        # pins table()'s style-token contract (None/"chrome"/"busy"/"stale")
+        # pins table()'s style-token contract (None/"chrome"/"busy"/"stale"/"abandoned")
         # -- the shared vocabulary of both renderers
         rows, _ = mod.fetch(None, True, 100)
         lines, styles, _ = mod.table(rows, 0, 140)
         sids = [r["sid"] for r in rows]
         busy_idx = 2 + sids.index("ses_B1busy")
-        stale_idx = 2 + sids.index("ses_H6cut")
+        stale_idx = 2 + sids.index("ses_I7clm")
+        gone_idx = 2 + sids.index("ses_H6cut")
         self.assertEqual(styles[busy_idx], "busy")
         self.assertEqual(styles[stale_idx], "stale")
+        self.assertEqual(styles[gone_idx], "abandoned")
+        # the STATE field is 6 wide: a 9-char state must truncate with the
+        # table's ellipsis-and-gutter convention, not abut the AGENT column
+        self.assertIn("aban… ", lines[gone_idx])
         self.assertEqual(styles[0], "chrome")  # header
         self.assertEqual(styles[1], "chrome")  # header rule
         self.assertEqual(styles[-1], "chrome")  # summary
@@ -469,6 +516,7 @@ class TestColor(FixtureTest):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn(b"\x1b[1;36m", p.stdout)  # bold cyan: BUSY
         self.assertIn(b"\x1b[33m", p.stdout)  # subdued yellow: busy?
+        self.assertIn(b"\x1b[2;33m", p.stdout)  # dim yellow: abandoned
         self.assertNotIn(b"\x1b[1;33m", p.stdout)  # not bold anymore
         self.assertIn(b"\x1b[37m", p.stdout)  # white chrome (not bold)
         self.assertNotIn(b"\x1b[2m", p.stdout)  # dim is gone everywhere
@@ -479,6 +527,7 @@ class TestColor(FixtureTest):
         self.assertNotIn(b"\x1b[36m", p.stdout)
         self.assertNotIn(b"\x1b[33m", p.stdout)
         self.assertIn(b"\x1b[1m", p.stdout)  # BUSY/busy? stay bold
+        self.assertIn(b"\x1b[2m", p.stdout)  # abandoned is dim without colors
 
     def test_color_auto_piped_is_plain(self):
         p = self.run_cli("--all")  # stdout is a pipe -> auto -> no colors
@@ -501,7 +550,7 @@ class TestWatchLoop(FixtureTest):
     def test_watch_survives_db_error(self):
         # the --watch loop must render an error frame and keep looping,
         # not die on the first failed read
-        def corrupt():
+        def corrupt(_master=None, _proc=None):
             for suffix in ("-wal", "-shm"):
                 try:
                     os.remove(self.db + suffix)
@@ -543,9 +592,12 @@ class TestInteractive(FixtureTest):
         # leads); 10 x j walks down to ses_A0idle at index 10.
         out, alive, rc = run_pty(
             self.iargs(),
-            keys=[b"jjjjjjjjjj", 0.4, b"m", 0.4, b"prov/mdl#v2\n", 1.0],
+            keys=[b"jjjjjjjjjj", 0.4, b"m", 0.4, b"prov/mdl#v2\n", repaint, 0.8],
             root=self.root,
         )
+        self.assertNotIn(b"Traceback", out)
+        self.assertTrue(alive, "UI died after the model switch")
+        self.assertIn(b"model s_A0idle: ok", plain(out))
         log = read_stub_log(self.stub_log)
         self.assertEqual(len(log), 1, f"expected exactly one call, got {log}")
         argv = log[0]
@@ -557,9 +609,13 @@ class TestInteractive(FixtureTest):
 
     def test_delete_confirm_blocks_past_poll_timeout(self):
         # 'd' then hesitate >2s, then 'y': confirmation must still be pending.
+        # the selected row is row 0 = ses_E4nomsg (newest since the LEFT JOIN)
         out, alive, rc = run_pty(
-            self.iargs(), keys=[b"d", 2.6, b"y", 1.2], root=self.root
+            self.iargs(), keys=[b"d", 2.6, b"y", repaint, 0.8], root=self.root
         )
+        self.assertNotIn(b"Traceback", out)
+        self.assertTrue(alive, "UI died after the delete")
+        self.assertIn(b"delete _E4nomsg: ok", plain(out))
         log = read_stub_log(self.stub_log)
         self.assertEqual(len(log), 1, f"expected one delete call, got {log}")
         self.assertEqual(log[0][:2], ["api", "delete"])
@@ -572,7 +628,7 @@ class TestInteractive(FixtureTest):
         self.assertIn(b"terminal too small", plain(out))
 
     def test_db_error_keeps_ui_alive(self):
-        def corrupt():
+        def corrupt(_master=None, _proc=None):
             for suffix in ("", "-wal", "-shm"):
                 try:
                     os.remove(self.db + suffix)
@@ -590,7 +646,7 @@ class TestInteractive(FixtureTest):
     def test_vanished_db_keeps_ui_alive(self):
         # the DB file disappearing (opencode upgrade/move) must degrade the
         # same way as corruption: keep the view, show an error status
-        def vanish():
+        def vanish(_master=None, _proc=None):
             for suffix in ("", "-wal", "-shm"):
                 try:
                     os.remove(self.db + suffix)
@@ -653,15 +709,15 @@ class TestInteractive(FixtureTest):
         self.assertNotIn(b"\x1b[36m", out_nc)
         self.assertNotIn(b"\x1b[33m", out_nc)
 
-    def test_help_bar_whole_words_fit_at_120_cols(self):
-        # whole words (interrupt, delete, refresh) are back; the full bar
-        # (~110 chars) fits on a wide terminal and truncates gracefully
-        # on narrow ones
-        out, alive, rc = run_pty(self.iargs(), keys=[0.8], root=self.root, cols=120)
+    def test_help_bar_whole_words_fit_at_130_cols(self):
+        # whole words (interrupt, delete, refresh); the full bar
+        # fits on a wide terminal and truncates gracefully on narrow ones
+        out, alive, rc = run_pty(self.iargs(), keys=[0.8], root=self.root, cols=130)
         self.assertIn(b"q quit", plain(out))
         self.assertIn(b"A all", plain(out))
         self.assertIn(b"interrupt", plain(out))
-        self.assertIn(b"delete", plain(out))
+        self.assertIn(b"del", plain(out))
+        self.assertIn(b"del abandoned", plain(out))
 
     def test_selection_is_white_on_blue(self):
         # the row under the interactive cursor: bold white text on a blue
@@ -673,6 +729,102 @@ class TestInteractive(FixtureTest):
         )
         self.assertIn(b"\x1b[44m", out)  # blue band: selected row
         self.assertIn(b"\x1b[37m", out)  # white chrome text
+
+    def test_bulk_discard_abandoned(self):
+        # 'D' offers discarding abandoned sessions in view, with an explicit
+        # warning: once deleted they cannot be resumed or restarted
+        out, alive, rc = run_pty(
+            self.iargs(), keys=[b"D", 0.6, b"y", repaint, 0.8], root=self.root
+        )
+        plain_out = plain(out)
+        self.assertIn(b"discard 1 abandoned", plain_out)
+        self.assertIn(b"children", plain_out)
+        self.assertIn(b"cannot restart/resume", plain_out)
+        self.assertNotIn(b"Traceback", out)  # the batch must not crash the UI
+        self.assertTrue(alive, "UI died during/after the batch")
+        self.assertIn(b"discarded 1/1 abandoned", plain_out)
+        log = read_stub_log(self.stub_log)
+        self.assertEqual(len(log), 1, f"expected one delete call, got {log}")
+        self.assertEqual(log[0][:3], ["api", "delete", "/api/session/ses_H6cut"])
+
+    def test_bulk_discard_unverified_db_fails_closed(self):
+        # corrupt DB mid-batch: claims are unverifiable -> nothing is
+        # deleted, the summary survives the failed view refresh
+        def corrupt_db(_master=None, _proc=None):
+            for suffix in ("-wal", "-shm"):
+                try:
+                    os.remove(self.db + suffix)
+                except FileNotFoundError:
+                    pass
+            with open(self.db, "wb") as f:
+                f.write(b"this is not a database")
+
+        out, alive, rc = run_pty(
+            self.iargs(),
+            keys=[b"D", corrupt_db, 0.4, b"y", repaint, 0.8],
+            root=self.root,
+        )
+        self.assertNotIn(b"Traceback", out)
+        self.assertEqual(read_stub_log(self.stub_log), [])
+        plain_out = plain(out)
+        self.assertIn(b"unverified", plain_out)
+        self.assertIn(b"refresh failed", plain_out)
+
+    def test_help_bar_never_clips_a_segment(self):
+        # a segment that does not fully fit is skipped whole: the old
+        # behaviour clipped "q quit" into "q q" at 120 cols
+        out, alive, rc = run_pty(self.iargs(), keys=[0.8], root=self.root, cols=120)
+        plain_out = plain(out)
+        self.assertIn(b"D del abandoned", plain_out)
+        self.assertNotIn(b"q q", plain_out)
+
+    def test_bulk_discard_prompt_survives_80_cols(self):
+        out, alive, rc = run_pty(
+            self.iargs(), keys=[b"D", 0.6, b"n", 0.8], root=self.root, cols=80
+        )
+        plain_out = plain(out)
+        self.assertIn(b"y/n", plain_out)
+        self.assertIn(b"children", plain_out)
+        self.assertIn(b"cannot restart/resume", plain_out)
+
+    def test_bulk_discard_skips_newly_claimed(self):
+        # a session that gained a claim between listing and confirming is
+        # skipped: opencode will auto-resume it, deleting would be a loss
+        def claim_it(_master=None, _proc=None):
+            import sqlite3
+
+            con = sqlite3.connect(self.db)
+            con.execute(
+                "UPDATE session_v2 SET time_suspended = ? WHERE id = ?",
+                (int(time.time() * 1000), "ses_H6cut"),
+            )
+            con.commit()
+            con.close()
+
+        out, alive, rc = run_pty(
+            self.iargs(),
+            keys=[b"D", claim_it, 0.4, b"y", repaint, 0.8],
+            root=self.root,
+        )
+        self.assertEqual(read_stub_log(self.stub_log), [])
+        self.assertIn(b"now claimed", plain(out))
+
+    def test_bulk_discard_confirm_blocks_past_poll_timeout(self):
+        out, alive, rc = run_pty(
+            self.iargs(), keys=[b"D", 2.6, b"y", repaint, 0.8], root=self.root
+        )
+        self.assertNotIn(b"Traceback", out)
+        self.assertTrue(alive, "UI died during/after the batch")
+        self.assertIn(b"discarded 1/1 abandoned", plain(out))
+        self.assertEqual(len(read_stub_log(self.stub_log)), 1)
+
+    def test_bulk_discard_abandoned_cancel(self):
+        out, alive, rc = run_pty(
+            self.iargs(), keys=[b"D", 0.6, b"n", 0.8], root=self.root
+        )
+        self.assertEqual(read_stub_log(self.stub_log), [])
+        self.assertIn(b"discard 1 abandoned", plain(out))
+        self.assertIn(b"cancelled", plain(out))
 
 
 if __name__ == "__main__":

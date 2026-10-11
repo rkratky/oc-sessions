@@ -47,6 +47,7 @@ oc-sessions -i         # interactive
 | `r` | refresh |
 | `a` | toggle 2s auto-refresh |
 | `A` | show/hide all sessions |
+| `D` | discard all abandoned sessions in view (asks y/n; deleted transcripts cannot be resumed or restarted) |
 | `q` | quit |
 
 ## Columns
@@ -55,7 +56,7 @@ oc-sessions -i         # interactive
 | --- | --- |
 | LAST | time of the session's last activity |
 | AGE | how long ago that was |
-| STATE | `BUSY` = turn in progress · `busy?` = a turn started but never finished — its `idle` end-marker never landed — and it has been silent for 5+ min (interrupted, crashed, or hung) · `idle` = between turns · `new` = no turn activity yet |
+| STATE | `BUSY` = turn in progress · `busy?` = a turn started but never finished — its `idle` end-marker never landed — and it has been silent for 5+ min (interrupted, crashed, or hung); opencode holds its execution claim and tries to auto-resume it at the next service restart (bounded attempts, then the turn is marked failed) · `abandoned` = stalled like `busy?` but with **no execution claim**: nothing will ever finish or auto-resume it (only a manual resume can continue the work) · `idle` = between turns · `new` = no turn activity yet |
 | AGENT | (sub)agent running the session |
 | MODEL | current model pin — switch with `m` |
 | DIR | project directory (last two path segments) |
@@ -65,4 +66,6 @@ oc-sessions -i         # interactive
 
 With `--all` (or `A` in the UI), sessions with an in-progress or stalled turn (`BUSY`/`busy?`) float to the top; everything else follows newest-first.
 
-Colors: `--color auto|always|never` (default `auto` — colors on a real terminal, `NO_COLOR` respected). Palette-relative ANSI, so your terminal's dark or light theme picks readable shades: `BUSY` bold cyan, `busy?` yellow (subdued — it's a maybe, not an alert), chrome white, cursor row white on blue.
+Colors: `--color auto|always|never` (default `auto` — colors on a real terminal, `NO_COLOR` respected). Palette-relative ANSI, so your terminal's dark or light theme picks readable shades: `BUSY` bold cyan, `busy?` yellow (subdued — it's a maybe, not an alert), `abandoned` dim yellow, chrome white, cursor row white on blue.
+
+Bulk cleanup: `D` discards every `abandoned` session in the current view after a y/n confirmation. Deleting a session also deletes its child sessions, and a deleted transcript can never be resumed or restarted — the confirmation says so. Before each delete the tool re-checks the claim and skips sessions that have gained one (they became auto-resumable). Abandoned sessions without a pinned model are only visible — and only discardable — with `--empty`.

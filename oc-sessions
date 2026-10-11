@@ -30,19 +30,36 @@ RESET = "\x1b[0m"
 WHITE = "\x1b[37m"  # chrome: header, rules, footer
 CYAN_BOLD = "\x1b[1;36m"  # BUSY
 YELLOW = "\x1b[33m"  # busy? (deliberately not bold: subdued)
+DIM_YELLOW = "\x1b[2;33m"  # abandoned (certainly dead: dimmer still)
+DIM = "\x1b[2m"  # abandoned without colors
 
 # Help bar as (text, is_key) segments: keys render bold, separators and
 # descriptions render dim.
 HINT_SEGS = (
-    ("↑↓", True), ("/", False), ("jk", True), (" select · ", False),
-    ("PgUp", True), ("/", False), ("PgDn", True), (" page · ", False),
-    ("d", True), (" delete · ", False),
-    ("i", True), (" interrupt · ", False),
-    ("m", True), (" model · ", False),
-    ("r", True), (" refresh · ", False),
-    ("a", True), (" auto-refresh · ", False),
-    ("A", True), (" all · ", False),
-    ("q", True), (" quit", False),
+    ("↑↓", True),
+    ("/", False),
+    ("jk", True),
+    (" select · ", False),
+    ("PgUp", True),
+    ("/", False),
+    ("PgDn", True),
+    (" page · ", False),
+    ("d", True),
+    (" del · ", False),
+    ("i", True),
+    (" interrupt · ", False),
+    ("m", True),
+    (" model · ", False),
+    ("r", True),
+    (" refresh · ", False),
+    ("a", True),
+    (" auto-refresh · ", False),
+    ("A", True),
+    (" all · ", False),
+    ("D", True),
+    (" del abandoned · ", False),
+    ("q", True),
+    (" quit", False),
 )
 
 
@@ -67,9 +84,9 @@ def model_str(model_json):
     mid = m.get("id")
     if not mid:
         return "-"
-    s = f'{m.get("providerID", "?")}/{mid}'
+    s = f"{m.get('providerID', '?')}/{mid}"
     if m.get("variant"):
-        s += f'#{m["variant"]}'
+        s += f"#{m['variant']}"
     return s
 
 
@@ -102,18 +119,22 @@ def fmt_age(ts_ms, now_ms):
     return f"{int(age // 86400)}d"
 
 
-def state_of(turn_type, turn_ts, now_ms):
+def state_of(turn_type, turn_ts, now_ms, claimed):
     # The latest *turn-relevant* row decides: 'idle' is written when a turn
     # finishes, so 'user'/'assistant' as the latest such row means a turn is
     # in progress (or was cut off). Other row types (model-switched, system,
     # compaction, ...) are not turn activity and must never look BUSY.
+    # A stalled turn that still holds its execution claim will be
+    # auto-resumed by opencode at the next service restart (busy?); without
+    # a claim nothing will ever finish it (abandoned).
     if turn_type is None:
-        return "new"
+        # claimed with no messages yet: a turn just started (auto-resumable)
+        return "busy?" if claimed else "new"
     if turn_type == "idle":
         return "idle"
     if now_ms - turn_ts < 300000:
         return "BUSY"
-    return "busy?"
+    return "busy?" if claimed else "abandoned"
 
 
 def fetch(minutes, include_empty, limit):
@@ -129,7 +150,7 @@ def fetch(minutes, include_empty, limit):
         # visible; they are measured/sorted by their creation time.
         q = """
             SELECT s.id, s.agent, s.model, s.parent_id, s.directory, s.title,
-                   m.time_created, s.time_created
+                   m.time_created, s.time_created, s.time_suspended
             FROM session_v2 s
             LEFT JOIN (SELECT session_id, MAX(seq) AS ms FROM session_message
                        GROUP BY session_id) x
@@ -161,7 +182,17 @@ def fetch(minutes, include_empty, limit):
 
     now_ms = time.time() * 1000
     out = []
-    for sid, agent, model, parent, directory, title, last_ts, created_ts in rows:
+    for (
+        sid,
+        agent,
+        model,
+        parent,
+        directory,
+        title,
+        last_ts,
+        created_ts,
+        claimed_ts,
+    ) in rows:
         try:
             mid = json.loads(model or "{}").get("id")
         except Exception:
@@ -178,7 +209,7 @@ def fetch(minutes, include_empty, limit):
                 directory=directory,
                 title=title,
                 last_ts=last_ts if last_ts is not None else created_ts,
-                state=state_of(turn_type, turn_ts, now_ms),
+                state=state_of(turn_type, turn_ts, now_ms, claimed_ts is not None),
             )
         )
     if minutes is None:
@@ -198,8 +229,12 @@ def layout(cols):
     for agent, model, dire in ((20, 40, 22), (20, 30, 14), (18, 24, 10), (16, 18, 0)):
         room = cols - base - agent - model - dire
         if room >= 7 or (dire == 0 and room >= 0):
-            return dict(agent=agent, model=model, dir=dire,
-                        title=max(0, room - 1) if room >= 3 else 0)
+            return dict(
+                agent=agent,
+                model=model,
+                dir=dire,
+                title=max(0, room - 1) if room >= 3 else 0,
+            )
     return dict(agent=10, model=16, dir=0, title=0)
 
 
@@ -217,13 +252,22 @@ def table(rows, more, cols):
 
     def assemble(last, age, state, agent, model, dire, parent, title, sess):
         return (
-            f"{last:<9}{age:>5}  {state:<6}"
+            f"{last:<9}{age:>5}  {tr(state, 5):<6}"
             f"{cell(agent, w['agent'])}{cell(model, w['model'])}{cell(dire, w['dir'])}"
             f"{parent:>8}  {cell(title, w['title'])}{' ' if w['title'] else ''}{sess}"
         )
 
-    hdr = assemble("LAST", "AGE", "STATE", "AGENT", "MODEL", "DIR", "PARENT",
-                   "" if w["title"] == 0 else "TITLE", "SESSION")
+    hdr = assemble(
+        "LAST",
+        "AGE",
+        "STATE",
+        "AGENT",
+        "MODEL",
+        "DIR",
+        "PARENT",
+        "" if w["title"] == 0 else "TITLE",
+        "SESSION",
+    )
     lines = [hdr, "-" * min(len(hdr), cols)]
     styles = ["chrome", "chrome"]
     busy = 0
@@ -235,19 +279,37 @@ def table(rows, more, cols):
             busy += 1
         dir_short = "/".join(r["directory"].rstrip("/").split("/")[-2:])
         line = assemble(
-            clock, age, state, r["agent"], r["model"], dir_short,
+            clock,
+            age,
+            state,
+            r["agent"],
+            r["model"],
+            dir_short,
             short(r["parent"]) if r["parent"] else "-",
-            r["title"], short(r["sid"]),
+            r["title"],
+            short(r["sid"]),
         )
         lines.append(line)
-        styles.append({"BUSY": "busy", "busy?": "stale", "new": "chrome"}.get(state))
+        styles.append(
+            {
+                "BUSY": "busy",
+                "busy?": "stale",
+                "abandoned": "abandoned",
+                "new": "chrome",
+            }.get(state)
+        )
     if more > 0:
         lines.append(tr(f"… and {more} more (raise -n/--all or -l)", cols))
         styles.append("chrome")
     lines.append("-" * min(len(hdr), cols))
     styles.append("chrome")
-    lines.append(tr(f"{len(rows)} shown | {busy} in progress | "
-                    f"PARENT '-' = primary session, else the spawning session", cols))
+    gone = sum(1 for r in rows if r["state"] == "abandoned")
+    counts = f"{len(rows)} shown | {busy} in progress"
+    if gone:
+        counts += f" | {gone} abandoned"
+    lines.append(
+        tr(counts + " | PARENT '-' = primary session, else the spawning session", cols)
+    )
     styles.append("chrome")
     return lines, styles, busy
 
@@ -269,6 +331,8 @@ def render(rows, more, color):
             out.append((CYAN_BOLD if color else BOLD) + line + RESET)
         elif st == "stale":
             out.append((YELLOW if color else BOLD) + line + RESET)
+        elif st == "abandoned":
+            out.append((DIM_YELLOW if color else DIM) + line + RESET)
         elif st == "chrome":
             out.append((WHITE + line + RESET) if color else line)
         else:
@@ -283,18 +347,46 @@ def run_action(action, sid, model=None):
     elif action == "interrupt":
         cmd = ["opencode", "api", "post", f"/api/session/{sid}/interrupt"]
     elif action == "model":
-        cmd = ["opencode", "api", "post", f"/api/session/{sid}/model",
-               "-d", json.dumps({"model": model})]
+        cmd = [
+            "opencode",
+            "api",
+            "post",
+            f"/api/session/{sid}/model",
+            "-d",
+            json.dumps({"model": model}),
+        ]
     else:
         return False, f"unknown action {action}"
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
     except subprocess.TimeoutExpired:
         return False, f"{action} {short(sid)}: timed out"
+    except OSError as e:
+        return False, f"{action} {short(sid)}: {e}"
     out = " ".join((p.stdout + p.stderr).split())
     if p.returncode == 0:
         return True, f"{action} {short(sid)}: ok {out[:90]}".rstrip()
     return False, f"{action} {short(sid)}: rc={p.returncode} {out[:110]}".rstrip()
+
+
+def claim_exists(sid):
+    # True / False / None: None means claims are UNVERIFIABLE (DB missing,
+    # corrupt, or locked) — callers must fail closed (do not delete).
+    if not os.path.exists(DB):
+        return None
+    try:
+        con = sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=1)
+    except sqlite3.Error:
+        return None
+    try:
+        row = con.execute(
+            "SELECT time_suspended FROM session_v2 WHERE id = ?", (sid,)
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    finally:
+        con.close()
+    return bool(row and row[0] is not None)
 
 
 def interactive(args):
@@ -333,14 +425,20 @@ def interactive(args):
                 curses.use_default_colors()
                 curses.init_pair(1, curses.COLOR_CYAN, -1)  # BUSY
                 curses.init_pair(2, curses.COLOR_YELLOW, -1)  # busy?
-                curses.init_pair(3, curses.COLOR_WHITE,
-                                 curses.COLOR_BLUE)  # cursor row
+                curses.init_pair(3, curses.COLOR_WHITE, curses.COLOR_BLUE)  # cursor row
                 curses.init_pair(4, curses.COLOR_WHITE, -1)  # chrome/status
                 pairs_ok = True
             except curses.error:
                 pass
-        state = {"rows": [], "more": 0, "sel": 0, "scroll": 0, "all": bool(args.all),
-                 "auto": True, "status": "ready"}
+        state = {
+            "rows": [],
+            "more": 0,
+            "sel": 0,
+            "scroll": 0,
+            "all": bool(args.all),
+            "auto": True,
+            "status": "ready",
+        }
 
         def refetch():
             minutes = None if state["all"] else args.minutes
@@ -394,29 +492,37 @@ def interactive(args):
                     attr = curses.A_BOLD | (curses.color_pair(1) if pairs_ok else 0)
                 elif st == "stale":
                     attr = curses.color_pair(2) if pairs_ok else 0  # subdued
+                elif st == "abandoned":
+                    attr = curses.A_DIM | (curses.color_pair(2) if pairs_ok else 0)
                 else:
                     attr = curses.A_NORMAL
                 if rows and 2 <= i < 2 + len(rows) and i - 2 == sel:
                     # cursor row: bold white on a blue band (plain reverse
                     # of the default colors reads as dim gray text)
-                    attr = curses.A_BOLD | (curses.color_pair(3) if pairs_ok
-                                            else curses.A_REVERSE)
+                    attr = curses.A_BOLD | (
+                        curses.color_pair(3) if pairs_ok else curses.A_REVERSE
+                    )
                 try:
-                    stdscr.addnstr(i - start, 0,
-                                   lines[i].ljust(c)[:c], c, attr)
+                    stdscr.addnstr(i - start, 0, lines[i].ljust(c)[:c], c, attr)
                 except curses.error:
                     pass  # ambiguous-width glyphs can overflow; skip the cell
-            status = state["status"] + ("  [auto 2s]" if state["auto"] else "")
-            status_attr = (curses.color_pair(4) if pairs_ok else curses.A_REVERSE)
-            stdscr.addnstr(h - 2, 0, status.ljust(c)[:c - 1], c - 1,
-                           status_attr)
+            status = state["status"]
+            if not state.get("modal") and state["auto"]:
+                status += "  [auto 2s]"
+            status_attr = curses.color_pair(4) if pairs_ok else curses.A_REVERSE
+            stdscr.addnstr(h - 2, 0, status.ljust(c)[: c - 1], c - 1, status_attr)
             x = 0
             for text, is_key in HINT_SEGS:
-                if x >= c - 1:
-                    break
+                if x + len(text) > c - 1:
+                    break  # a segment that does not fully fit is skipped whole
                 try:
-                    stdscr.addnstr(h - 1, x, text, min(len(text), c - 1 - x),
-                                   curses.A_BOLD if is_key else curses.A_DIM)
+                    stdscr.addnstr(
+                        h - 1,
+                        x,
+                        text,
+                        len(text),
+                        curses.A_BOLD if is_key else curses.A_DIM,
+                    )
                 except curses.error:
                     break  # ambiguous-width glyphs can overflow; drop the rest
                 x += len(text)
@@ -432,9 +538,10 @@ def interactive(args):
                 break
             if k == curses.KEY_RESIZE:
                 state["scroll"] = 0
-            elif k == -1:  # auto-refresh tick
-                if refetch():
-                    state["status"] = "refreshed"
+            elif k == -1:
+                # auto-refresh tick: refresh data silently, so the result of
+                # an action stays visible in the status line
+                refetch()
             elif k in (curses.KEY_DOWN, ord("j")) and n:
                 state["sel"] = min(state["sel"] + 1, n - 1)
             elif k in (curses.KEY_UP, ord("k")) and n:
@@ -448,11 +555,16 @@ def interactive(args):
                     state["status"] = "refreshed"
             elif k == ord("a"):
                 state["auto"] = not state["auto"]
-                state["status"] = f"auto-refresh {'on (2s)' if state['auto'] else 'off'}"
+                state["status"] = (
+                    f"auto-refresh {'on (2s)' if state['auto'] else 'off'}"
+                )
             elif k == ord("A"):
                 state["all"] = not state["all"]
-                state["status"] = ("showing all sessions" if state["all"]
-                                   else f"showing last {args.minutes:g} min")
+                state["status"] = (
+                    "showing all sessions"
+                    if state["all"]
+                    else f"showing last {args.minutes:g} min"
+                )
                 refetch()
             elif n == 0:
                 state["status"] = "no sessions in view"
@@ -486,6 +598,65 @@ def interactive(args):
                         state["status"] = msg
                         if ok:
                             refetch()
+            elif k == ord("D"):
+                gone = [r for r in state["rows"] if r["state"] == "abandoned"]
+                if not gone:
+                    state["status"] = "no abandoned sessions in view"
+                else:
+                    # front-load y/n and keep the line short: the warning
+                    # must survive even at the 74-column floor
+                    state["status"] = (
+                        f"y/n: discard {len(gone)} abandoned (+children)?"
+                        f" deleted = cannot restart/resume"
+                    )
+                    state["modal"] = True
+                    draw()
+                    stdscr.timeout(-1)  # modal: block for the answer
+                    yn = stdscr.getch()
+                    curses.flushinp()  # drop keys typed while waiting
+                    if yn in (ord("y"), ord("Y")):
+                        ok = skipped = unverified = done = 0
+                        try:
+                            for done, r in enumerate(gone, 1):
+                                res = claim_exists(r["sid"])
+                                if res:
+                                    skipped += 1  # gained a claim: auto-resumable
+                                    continue
+                                if res is None:
+                                    unverified += 1  # claims unverifiable: fail closed
+                                    continue
+                                good, _ = run_action("delete", r["sid"])
+                                ok += good
+                                if done % 20 == 0:
+                                    state["status"] = f"discarding {done}/{len(gone)}…"
+                                    draw()
+                        except KeyboardInterrupt:
+                            summary = (
+                                f"stopped during item {done}/{len(gone)}:"
+                                f" discarded {ok}"
+                            )
+                            if skipped:
+                                summary += f", {skipped} skipped"
+                            if unverified:
+                                summary += f", {unverified} unverified"
+                        else:
+                            summary = f"discarded {ok}/{len(gone)} abandoned"
+                            if skipped:
+                                summary += f", {skipped} skipped (now claimed)"
+                            if unverified:
+                                summary += f", {unverified} unverified (not deleted)"
+                            if ok + skipped + unverified < len(gone):
+                                summary += (
+                                    f", {len(gone) - ok - skipped - unverified} failed"
+                                )
+                        curses.flushinp()
+                        if refetch():
+                            state["status"] = summary
+                        else:
+                            state["status"] = summary + " (view refresh failed)"
+                    else:
+                        state["status"] = "cancelled"
+                    state["modal"] = False
 
     curses.wrapper(main)
 
@@ -509,21 +680,50 @@ def main():
         description="Show OpenCode sessions with their (sub)agents and pinned models."
     )
     ap.add_argument(
-        "-n", "--minutes", type=nonneg_float, default=15,
+        "-n",
+        "--minutes",
+        type=nonneg_float,
+        default=15,
         help="show sessions active in the last N minutes (default 15)",
     )
-    ap.add_argument("-a", "--all", action="store_true",
-                    help="show all sessions: live/stalled ones first, then by date")
-    ap.add_argument("-l", "--limit", type=pos_int, default=40,
-                    help="max rows to display (default 40)")
-    ap.add_argument("--empty", action="store_true",
-                    help="also show sessions with no model pinned (fixtures/noise)")
-    ap.add_argument("--color", choices=("auto", "always", "never"), default="auto",
-                    help="colorize output (default: auto = when on a terminal)")
-    ap.add_argument("--watch", nargs="?", const=2.0, type=nonneg_float, metavar="SEC",
-                    help="auto-refresh every SEC seconds (default 2, min 0.5)")
-    ap.add_argument("-i", "--interactive", action="store_true",
-                    help="interactive mode: arrow keys + d/i/m actions")
+    ap.add_argument(
+        "-a",
+        "--all",
+        action="store_true",
+        help="show all sessions: live/stalled ones first, then by date",
+    )
+    ap.add_argument(
+        "-l",
+        "--limit",
+        type=pos_int,
+        default=40,
+        help="max rows to display (default 40)",
+    )
+    ap.add_argument(
+        "--empty",
+        action="store_true",
+        help="also show sessions with no model pinned (fixtures/noise)",
+    )
+    ap.add_argument(
+        "--color",
+        choices=("auto", "always", "never"),
+        default="auto",
+        help="colorize output (default: auto = when on a terminal)",
+    )
+    ap.add_argument(
+        "--watch",
+        nargs="?",
+        const=2.0,
+        type=nonneg_float,
+        metavar="SEC",
+        help="auto-refresh every SEC seconds (default 2, min 0.5)",
+    )
+    ap.add_argument(
+        "-i",
+        "--interactive",
+        action="store_true",
+        help="interactive mode: arrow keys + d/i/m actions",
+    )
     args = ap.parse_args()
     minutes = None if args.all else args.minutes
 
