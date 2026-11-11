@@ -3,11 +3,11 @@
 # Read-only DB queries; actions (delete/interrupt/model) go through `opencode api`.
 #
 # Examples:
-#   oc-sessions              # sessions active in the last 15 min
-#   oc-sessions -n 120       # last 2 hours
-#   oc-sessions --all        # everything, oldest activity last
-#   oc-sessions --watch      # auto-refresh every 2 s (Ctrl+C to stop)
-#   oc-sessions -i           # interactive: arrows to select, d/i/m to act
+#   oc-sessions              # interactive: all sessions, primary only
+#   oc-sessions -n 120       # interactive, sessions active in the last 2 hours
+#   oc-sessions --subagents  # include subagent sessions (dimmed)
+#   oc-sessions --plain      # one-shot plain table (scripts/pipes)
+#   oc-sessions --watch      # plain auto-refresh every 2 s (Ctrl+C to stop)
 #   oc-sessions --empty      # also show sessions with no model set (fixtures)
 #
 # Model input for `m`: provider/model[#variant], e.g. openrouter/z-ai/glm-5.3-flash#max
@@ -27,11 +27,27 @@ DB = os.path.expanduser("~/.local/share/opencode/opencode.db")
 
 BOLD = "\x1b[1m"
 RESET = "\x1b[0m"
-WHITE = "\x1b[37m"  # chrome: header, rules, footer
+WHITE = "\x1b[37m"  # chrome: rules, footer
+WHITE_BOLD = "\x1b[1;37m"  # header labels
+CYAN = "\x1b[36m"  # BUSY subagent (quieter than a bold primary BUSY)
 CYAN_BOLD = "\x1b[1;36m"  # BUSY
 YELLOW = "\x1b[33m"  # busy? (deliberately not bold: subdued)
 DIM_YELLOW = "\x1b[2;33m"  # abandoned (certainly dead: dimmer still)
 DIM = "\x1b[2m"  # abandoned without colors
+
+# Line-drawing glyphs for the TUI; plain output never uses these.
+BOX = {"h": "─", "v": "│", "tl": "┌", "tr": "┐", "bl": "└", "br": "┘"}
+
+
+def line_chars(codec=None):
+    # The TUI falls back to ASCII only when the output encoding cannot carry
+    # box-drawing glyphs (e.g. LC_ALL=C); the plain renderer never asks.
+    enc = codec or getattr(sys.stdout, "encoding", None) or "ascii"
+    try:
+        BOX["h"].encode(enc)
+    except (LookupError, UnicodeEncodeError):
+        return {"h": "-", "v": "|", "tl": "+", "tr": "+", "bl": "+", "br": "+"}
+    return dict(BOX)
 
 # Help bar as (keys, description) pairs: keys render bold, descriptions dim.
 # A pair is drawn atomically so a key never appears without its description.
@@ -45,10 +61,40 @@ HINT_SEGS = (
     (("p",), " primary · "),
     (("r",), " refr · "),
     (("a",), " auto · "),
+    (("?",), " help · "),
     (("A",), " all · "),
-    (("D",), " del aband · "),
-    (("q",), " quit"),
+    (("q",), " quit · "),
+    (("D",), " del aband"),
 )
+
+# The help overlay's rows: (keys, description). Keep it complete, not clever.
+HELP = (
+    ("↑/↓  j/k", "select session"),
+    ("PgUp/PgDn  J/K", "move one full page"),
+    ("Home/End  g/G", "first / last row"),
+    ("Enter", "open in opencode"),
+    ("d", "delete session (and children)"),
+    ("i", "interrupt the running turn"),
+    ("m", "switch model pin"),
+    ("p", "primary only / subagents"),
+    ("r", "refresh now"),
+    ("a", "toggle 2s auto-refresh"),
+    ("A", "all sessions / last N min"),
+    ("D", "discard abandoned in view"),
+    ("?  h", "this help"),
+    ("q  Esc", "quit"),
+)
+
+
+def tui_chars(codec=None):
+    # Curses follows the locale, not sys.stdout.encoding (PEP 538 coerces
+    # that to UTF-8 even when LC_ALL=C would break line drawing).
+    try:
+        import locale
+
+        return line_chars(codec or locale.nl_langinfo(locale.CODESET))
+    except (AttributeError, ValueError):
+        return line_chars(codec)
 
 
 def short(sid):
@@ -125,12 +171,18 @@ def state_of(turn_type, turn_ts, now_ms, claimed):
     return "busy?" if claimed else "abandoned"
 
 
-def empty_hint(minutes, primary_only=False, tui=False):
+def empty_hint(minutes, primary_only=False, tui=False, hidden_subs=False):
     # Explain an empty view instead of leaving the user wondering whether the
     # tool is broken. --all has no window to widen, so it gets a plain message.
     # The remedy differs by context: the TUI has keys, the CLI has flags, and
     # a primary-only filter is not fixed by widening the window.
+    # hidden_subs: the caller probed the unfiltered view and found rows, so the
+    # filter (not an empty DB) is what made this view empty.
     if minutes is None:
+        if primary_only and hidden_subs:
+            if tui:
+                return "no primary sessions found — press p to include subagents"
+            return "no primary sessions found — try --subagents"
         return "no sessions found"
     if primary_only:
         if tui:
@@ -140,7 +192,7 @@ def empty_hint(minutes, primary_only=False, tui=False):
             )
         return (
             f"no primary sessions in the last {minutes:g} min"
-            " — try --all or drop -p"
+            " — try --subagents"
         )
     if tui:
         return f"no sessions in the last {minutes:g} min — press A for all"
@@ -230,6 +282,7 @@ def fetch(minutes, include_empty, limit, primary_only=False):
                 title=title,
                 last_ts=last_ts if last_ts is not None else created_ts,
                 state=state_of(turn_type, turn_ts, now_ms, claimed_ts is not None),
+                sub=parent is not None,
             )
         )
     if minutes is None:
@@ -241,38 +294,79 @@ def fetch(minutes, include_empty, limit, primary_only=False):
     return out[:limit], max(0, len(out) - limit)
 
 
-def layout(cols):
-    # Column widths that keep every rendered line within the terminal width.
-    # Fixed overhead: LAST 9 + AGE 5 + gap 2 + STATE 6 + PARENT 10 + SESSION 30
-    # = 62. TITLE gets the remainder minus a 1-char gap; width 0 hides it
-    # (only TITLE and DIR can hide). Practical floor: 62 columns, below
-    # which the compact fallback still overflows.
-    base = 62
-    for agent, model, dire in (
-        (20, 40, 22),
-        (20, 30, 14),
-        (18, 24, 10),
-        (16, 18, 0),
-        (10, 0, 0),
-        (0, 0, 0),
-    ):
-        room = cols - base - agent - model - dire
-        if room >= 7 or (dire == 0 and room >= 0):
-            return dict(
-                agent=agent,
-                model=model,
-                dir=dire,
-                title=max(0, room - 1) if room >= 3 else 0,
-            )
-    return dict(agent=0, model=0, dir=0, title=0)
+def dir_label(path):
+    # Only the final path segment: the parent chain is noise in a table whose
+    # rows already identify the project by title and session.
+    p = (path or "").rstrip("/")
+    if not p:
+        return path or "-"
+    return p.rsplit("/", 1)[-1]
 
 
-def table(rows, more, cols, hint=None):
+def layout(cols, rows=()):
+    # Widths follow the rows on screen, then stay frozen for the session
+    # (callers cache the dict): reflowing on every refresh is worse than
+    # truncating a value that appears later. STATE is fixed wide because
+    # 'abandoned' is always possible; TITLE keeps a floor so a long model
+    # cannot squeeze it out.
+    def widest(values, header):
+        return max([len(header)] + [len(str(v or "")) for v in values]) + 1
+
+    w = {
+        "cols": cols,
+        "state": 10 if cols >= 66 else max(6, cols - 56),
+        "agent": 0,
+        "dir": 0,
+        "model": 0,
+        "title": 0,
+    }
+    agent = min(max(widest([r.get("agent") for r in rows], "AGENT"), 11), 12)
+    dire = min(widest([dir_label(r.get("directory")) for r in rows], "DIR"), 24)
+    model = min(widest([r.get("model") for r in rows], "MODEL"), 40)
+    title = widest([r.get("title") for r in rows], "TITLE")
+
+    room = cols - 56 - w["state"]
+    title_min = min(title, 8) if room >= min(title, 8) + 1 else 0
+    if title_min:
+        w["title"] = title_min
+        room -= title_min + 1
+    # Reserve the later columns' minimums before granting a column more than
+    # its need: a long DIR basename must not starve MODEL (and a long MODEL
+    # must not starve the state/title floors we kept above).
+    wants = (("agent", agent, 8), ("dir", dire, 4), ("model", model, 8))
+    for i, (key, want, need) in enumerate(wants):
+        later = sum(n for _, _, n in wants[i + 1 :])
+        share = room - later
+        if share < need:
+            continue
+        w[key] = min(want, max(need, share))
+        room -= w[key]
+    if w["title"]:
+        w["title"] += max(0, room)
+    return w
+
+
+def style_of(state, sub):
+    # Style tokens shared by the ANSI renderer and curses. A subagent row
+    # borrows its state's token but is marked *_sub so both renderers can
+    # make it less prominent; a BUSY subagent stays cyan but loses the bold
+    # of a primary BUSY, so it still reads as busy without shouting.
+    if state == "BUSY":
+        return "busy_sub" if sub else "busy"
+    if state == "busy?":
+        return "stale_sub" if sub else "stale"
+    if state == "abandoned":
+        return "abandoned_sub" if sub else "abandoned"
+    if state == "new":
+        return "new_sub" if sub else "chrome"
+    return "idle_sub" if sub else None
+
+
+def table(rows, more, cols, hint=None, rule="-", widths=None):
     # Plain-text table shared by the ANSI renderer and the curses UI.
-    # Returns (lines, style_tokens, busy_count); tokens: None (plain),
-    # "chrome" (header/rules/footer/new rows), "busy" (BUSY row),
-    # "stale" (busy? row).
-    w = layout(cols)
+    # Returns (lines, style_tokens, busy_count); tokens: "hdr", None (plain),
+    # "chrome" (rules/footer/new rows), "busy", "stale", and their *_sub forms.
+    w = widths or layout(cols, rows)
 
     def cell(s, width):
         # Truncate one char early so even a trailing … leaves a 1-space
@@ -281,7 +375,7 @@ def table(rows, more, cols, hint=None):
 
     def assemble(last, age, state, agent, model, dire, parent, title, sess):
         return (
-            f"{last:<9}{age:>5}  {tr(state, 5):<6}"
+            f"{last:<9}{age:>5}  {cell(state, w['state'])}"
             f"{cell(agent, w['agent'])}{cell(model, w['model'])}{cell(dire, w['dir'])}"
             f"{parent:>8}  {cell(title, w['title'])}{' ' if w['title'] else ''}{sess[:30]:<30}"
         )
@@ -297,8 +391,8 @@ def table(rows, more, cols, hint=None):
         "" if w["title"] == 0 else "TITLE",
         "SESSION",
     )
-    lines = [hdr, "-" * min(len(hdr), cols)]
-    styles = ["chrome", "chrome"]
+    lines = [hdr, rule * min(len(hdr), cols)]
+    styles = ["hdr", "chrome"]
     if not rows and hint:
         lines.append(tr(hint, cols))
         styles.append("chrome")
@@ -309,7 +403,7 @@ def table(rows, more, cols, hint=None):
         state = r["state"]
         if state == "BUSY":
             busy += 1
-        dir_short = "/".join(r["directory"].rstrip("/").split("/")[-2:])
+        dir_short = dir_label(r["directory"])
         line = assemble(
             clock,
             age,
@@ -322,18 +416,11 @@ def table(rows, more, cols, hint=None):
             r["sid"],
         )
         lines.append(line)
-        styles.append(
-            {
-                "BUSY": "busy",
-                "busy?": "stale",
-                "abandoned": "abandoned",
-                "new": "chrome",
-            }.get(state)
-        )
+        styles.append(style_of(state, r["sub"]))
     if more > 0:
-        lines.append(tr(f"… and {more} more (raise -n/--all or -l)", cols))
+        lines.append(tr(f"… and {more} more (raise -l)", cols))
         styles.append("chrome")
-    lines.append("-" * min(len(hdr), cols))
+    lines.append(rule * min(len(hdr), cols))
     styles.append("chrome")
     gone = sum(1 for r in rows if r["state"] == "abandoned")
     counts = f"{len(rows)} shown | {busy} in progress"
@@ -346,6 +433,89 @@ def table(rows, more, cols, hint=None):
     return lines, styles, busy
 
 
+def body_height(h, footer_lines):
+    # Rows available for session data: minus the pinned header (2) and the
+    # status + hint bar (2); the trailing rule/summary (and any "more" line)
+    # are pinned too.
+    return max(1, h - 4 - footer_lines)
+
+
+def help_geometry(h, c):
+    # (top, left, width, height) of the centred help box, or None when the
+    # terminal cannot hold it.
+    keyw = max(len(k) for k, _ in HELP) + 2
+    width = keyw + max(len(d) for _, d in HELP) + 4
+    height = len(HELP) + 4
+    if height > h or width >= c - 1:
+        # width >= c-1 would put the right border at x = c-1, which put()
+        # refuses to paint (it keeps the bottom-right cell free): fall back
+        # to the plain list rather than drawing a box missing its edge.
+        return None
+    return ((h - height) // 2, (c - width) // 2, width, height)
+
+
+def draw_help(stdscr, chars=None):
+    import curses
+
+    h, c = stdscr.getmaxyx()
+    keyw = max(len(k) for k, _ in HELP) + 2
+
+    def put(y, x, text, attr):
+        if y < 0 or y >= h or x < 0 or x >= c - 1:
+            return
+        try:
+            stdscr.addnstr(y, x, text[: c - x - 1], c - x - 1, attr)
+        except curses.error:
+            pass  # ambiguous-width glyphs can overflow; skip the cell
+
+    geo = help_geometry(h, c)
+    if geo is None:
+        # No room for a box: a plain list beats a clipped one. Pad each
+        # line so table text behind the overlay never shows through.
+        for i, (key, desc) in enumerate(HELP):
+            if i >= h - 1:
+                break
+            put(i, 0, f"{key.ljust(keyw)}{desc}".ljust(c - 1), curses.A_NORMAL)
+        return
+    top, left, width, height = geo
+    ch = chars or line_chars()
+    top_rule = ch["tl"] + ch["h"] * (width - 2) + ch["tr"]
+    bottom_rule = ch["bl"] + ch["h"] * (width - 2) + ch["br"]
+    put(top, left, top_rule, curses.A_BOLD)
+    put(top + height - 1, left, bottom_rule, curses.A_BOLD)
+    for row in range(1, height - 1):
+        # Blank the interior first: the table is painted underneath, and a
+        # box that only draws its glyphs lets it bleed through the gaps.
+        put(top + row, left + 1, " " * (width - 2), curses.A_NORMAL)
+        put(top + row, left, ch["v"], curses.A_BOLD)
+        put(top + row, left + width - 1, ch["v"], curses.A_BOLD)
+    put(top, left + 2, " keys ", curses.A_BOLD)
+    put(top + height - 1, left + 2, " Esc closes ", curses.A_DIM)
+    for i, (key, desc) in enumerate(HELP):
+        put(top + 2 + i, left + 2, key, curses.A_BOLD)
+        put(top + 2 + i, left + 2 + keyw, desc, curses.A_DIM)
+
+
+def screen_rows(lines, styles, n_rows, sel, scroll, h):
+    # Split the table into pinned chrome and scrollable data, clamping the
+    # scroll offset so the selection stays visible. Returns
+    # (top, body, footer, scroll, visible) with (line, style) pairs.
+    top = list(zip(lines[:2], styles[:2]))
+    body = list(zip(lines[2 : 2 + n_rows], styles[2 : 2 + n_rows]))
+    footer = list(zip(lines[2 + n_rows :], styles[2 + n_rows :]))
+    visible = body_height(h, len(footer))
+    if n_rows:
+        if sel < scroll:
+            scroll = sel
+        if sel >= scroll + visible:
+            scroll = sel - visible + 1
+        scroll = max(0, min(scroll, n_rows - visible))
+        body = body[scroll : scroll + visible]
+    else:
+        scroll = 0
+    return top, body, footer, scroll, visible
+
+
 def color_enabled(mode, is_tty):
     if mode == "always":
         return True
@@ -354,17 +524,23 @@ def color_enabled(mode, is_tty):
     return is_tty and not os.environ.get("NO_COLOR")
 
 
-def render(rows, more, color, hint=None):
+def render(rows, more, color, hint=None, widths=None):
     cols = shutil.get_terminal_size((140, 20)).columns
-    lines, styles, _ = table(rows, more, cols, hint)
+    lines, styles, _ = table(rows, more, cols, hint, widths=widths)
     out = []
     for line, st in zip(lines, styles):
-        if st == "busy":
+        if st == "hdr":
+            out.append((WHITE_BOLD if color else BOLD) + line + RESET)
+        elif st == "busy":
             out.append((CYAN_BOLD if color else BOLD) + line + RESET)
+        elif st == "busy_sub":
+            out.append((CYAN if color else "") + line + RESET)
         elif st == "stale":
             out.append((YELLOW if color else BOLD) + line + RESET)
-        elif st == "abandoned":
+        elif st in ("stale_sub", "abandoned", "abandoned_sub"):
             out.append((DIM_YELLOW if color else DIM) + line + RESET)
+        elif st in ("idle_sub", "new_sub"):
+            out.append(DIM + line + RESET)
         elif st == "chrome":
             out.append((WHITE + line + RESET) if color else line)
         else:
@@ -472,13 +648,15 @@ def launch(row):
     return True
 
 
-def interactive(args):
+def interactive(args, window=15):
     if not sys.stdin.isatty():
-        sys.exit("oc-sessions: -i needs a terminal (tty)")
+        sys.exit("oc-sessions: interactive mode needs a terminal (tty)")
     import curses
     import locale
 
     locale.setlocale(locale.LC_ALL, "")
+    # Compute once: the TUI's glyph set cannot change while it runs.
+    glyphs = tui_chars()
     os.environ.setdefault("ESCDELAY", "80")  # snappy Esc
     use_color = color_enabled(args.color, sys.stdout.isatty())
 
@@ -518,14 +696,18 @@ def interactive(args):
             "more": 0,
             "sel": 0,
             "scroll": 0,
-            "all": bool(args.all),
-            "primary": bool(args.primary),
+            "all": bool(args.all or args.minutes is None),
+            "window": window,
+            "primary": bool(args.primary and not args.subagents),
             "auto": True,
+            "help": False,
+            "widths": None,
+            "layout_rows": [],
             "status": "ready",
         }
 
         def refetch():
-            minutes = None if state["all"] else args.minutes
+            minutes = None if state["all"] else state["window"]
             try:
                 rows, more = fetch(
                     minutes, args.empty, args.limit, state["primary"]
@@ -539,6 +721,10 @@ def interactive(args):
             if state["rows"] and state["sel"] < len(state["rows"]):
                 prev = state["rows"][state["sel"]]["sid"]
             state["rows"], state["more"] = rows, more
+            if rows:
+                # Keep the last real data set for width selection: an empty
+                # filter result must not shrink the columns.
+                state["layout_rows"] = rows
             n = len(state["rows"])
             if not n:
                 state["sel"] = 0
@@ -557,50 +743,95 @@ def interactive(args):
             rows, sel = state["rows"], state["sel"]
             stdscr.erase()
             h, c = stdscr.getmaxyx()
-            if h < 3 or c < 2:
+            if h < 8 or c < 20:
                 try:
                     stdscr.addnstr(0, 0, "terminal too small", max(0, c - 1))
                 except curses.error:
                     pass
                 stdscr.refresh()
                 return
+            # Re-layout only on startup/resize: a 2 s refresh must not reflow
+            # the columns under the user. Never cache widths derived from an
+            # empty row set, or a temporarily empty frame would freeze the
+            # columns (and MODEL would stay squeezed) for the whole session.
+            widths = state["widths"]
+            layout_rows = state["layout_rows"] or rows
+            if widths is None or widths["cols"] != c:
+                widths = layout(c, layout_rows)
+                if layout_rows:
+                    state["widths"] = widths
+            hidden_subs = False
+            if not rows and state["primary"]:
+                # Cheap probe, only on empty frames: the primary filter may be
+                # hiding subagent rows rather than the DB being empty.
+                try:
+                    probe, _ = fetch(
+                        None if state["all"] else state["window"],
+                        args.empty,
+                        1,
+                        False,
+                    )
+                    hidden_subs = bool(probe)
+                except (sqlite3.Error, OSError):
+                    hidden_subs = False
             lines, styles, _ = table(
                 rows,
                 state["more"],
                 c,
                 empty_hint(
-                    None if state["all"] else args.minutes,
+                    None if state["all"] else state["window"],
                     state["primary"],
                     tui=True,
+                    hidden_subs=hidden_subs,
                 ),
+                rule=glyphs["h"],
+                widths=widths,
             )
-            visible = max(1, h - 2)
-            sel_line = 2 + sel if rows else 2
-            if sel_line < state["scroll"]:
-                state["scroll"] = sel_line
-            if sel_line >= state["scroll"] + visible:
-                state["scroll"] = sel_line - visible + 1
-            start = state["scroll"]
-            for i in range(start, min(len(lines), start + visible)):
-                st = styles[i]
-                if st == "busy":
-                    attr = curses.A_BOLD | (curses.color_pair(1) if pairs_ok else 0)
-                elif st == "stale":
-                    attr = curses.color_pair(2) if pairs_ok else 0  # subdued
-                elif st == "abandoned":
-                    attr = curses.A_DIM | (curses.color_pair(2) if pairs_ok else 0)
-                else:
-                    attr = curses.A_NORMAL
-                if rows and 2 <= i < 2 + len(rows) and i - 2 == sel:
+
+            def attr_of(st, selected=False):
+                if selected:
                     # cursor row: bold white on a blue band (plain reverse
                     # of the default colors reads as dim gray text)
-                    attr = curses.A_BOLD | (
+                    return curses.A_BOLD | (
                         curses.color_pair(3) if pairs_ok else curses.A_REVERSE
                     )
+                if st == "hdr":
+                    return curses.A_BOLD
+                if st == "busy":
+                    return curses.A_BOLD | (curses.color_pair(1) if pairs_ok else 0)
+                if st == "busy_sub":
+                    return curses.color_pair(1) if pairs_ok else curses.A_NORMAL
+                if st == "stale":
+                    return curses.color_pair(2) if pairs_ok else 0  # subdued
+                if st in ("stale_sub", "abandoned", "abandoned_sub"):
+                    return curses.A_DIM | (curses.color_pair(2) if pairs_ok else 0)
+                if st in ("idle_sub", "new_sub"):
+                    return curses.A_DIM
+                return curses.A_NORMAL
+
+            def put(y, line, attr):
                 try:
-                    stdscr.addnstr(i - start, 0, lines[i].ljust(c)[:c], c, attr)
+                    stdscr.addnstr(y, 0, line.ljust(c)[:c], c, attr)
                 except curses.error:
                     pass  # ambiguous-width glyphs can overflow; skip the cell
+
+            # Header/rule and the footer (more line, rule, summary) are
+            # pinned; only the data rows scroll between them.
+            top, body, footer, state["scroll"], visible = screen_rows(
+                lines, styles, len(rows), sel, state["scroll"], h
+            )
+            state["page"] = visible
+            for j, (line, st) in enumerate(top):
+                put(j, line, attr_of(st))
+            for j, (line, st) in enumerate(body):
+                i = state["scroll"] + j
+                put(2 + j, line, attr_of(st, bool(rows) and i == sel))
+            base = h - 2 - len(footer)
+            for j, (line, st) in enumerate(footer):
+                if base + j >= h - 2:
+                    break
+                put(base + j, line, attr_of(st))
+
             status = state["status"]
             if not state.get("modal") and state["auto"]:
                 status += "  [auto 2s]"
@@ -619,30 +850,47 @@ def interactive(args):
                     x += len(desc)
                 except curses.error:
                     break  # ambiguous-width glyphs can overflow; drop the rest
+            if state["help"]:
+                draw_help(stdscr, glyphs)
             stdscr.refresh()
 
         refetch()
         while True:
             draw()
-            stdscr.timeout(2000 if state["auto"] else -1)
+            stdscr.timeout(
+                -1 if state["help"] else (2000 if state["auto"] else -1)
+            )
             k = stdscr.getch()
             n = len(state["rows"])
+            if state["help"]:
+                # modal: only the close keys do anything; a resize redraws
+                if k in (27, ord("?"), ord("h"), ord("q"), 10, 13, curses.KEY_ENTER):
+                    state["help"] = False
+                continue
             if k in (ord("q"), 27):
                 break
             if k == curses.KEY_RESIZE:
                 state["scroll"] = 0
+                state["widths"] = None
             elif k == -1:
                 # auto-refresh tick: refresh data silently, so the result of
                 # an action stays visible in the status line
                 refetch()
+            elif k in (ord("?"), ord("h")):
+                state["help"] = True
             elif k in (curses.KEY_DOWN, ord("j")) and n:
                 state["sel"] = min(state["sel"] + 1, n - 1)
             elif k in (curses.KEY_UP, ord("k")) and n:
                 state["sel"] = max(state["sel"] - 1, 0)
+            elif k in (curses.KEY_HOME, ord("g")) and n:
+                state["sel"] = 0
+                state["scroll"] = 0
+            elif k in (curses.KEY_END, ord("G")) and n:
+                state["sel"] = n - 1
             elif k in (curses.KEY_NPAGE, ord("J")) and n:
-                state["sel"] = min(state["sel"] + 10, n - 1)
+                state["sel"] = min(state["sel"] + state.get("page", 1), n - 1)
             elif k in (curses.KEY_PPAGE, ord("K")) and n:
-                state["sel"] = max(state["sel"] - 10, 0)
+                state["sel"] = max(state["sel"] - state.get("page", 1), 0)
             elif k == ord("r"):
                 if refetch():
                     state["status"] = "refreshed"
@@ -656,7 +904,7 @@ def interactive(args):
                 state["status"] = (
                     "showing all sessions"
                     if state["all"]
-                    else f"showing last {args.minutes:g} min"
+                    else f"showing last {state['window']:g} min"
                 )
                 refetch()
             elif k == ord("p"):
@@ -787,14 +1035,14 @@ def main():
         "-n",
         "--minutes",
         type=nonneg_float,
-        default=15,
-        help="show sessions active in the last N minutes (default 15)",
+        default=None,
+        help="only sessions active in the last N minutes (default: all)",
     )
     ap.add_argument(
         "-a",
         "--all",
         action="store_true",
-        help="show all sessions: live/stalled ones first, then by date",
+        help="show all sessions: live/stalled ones first, then by date (default)",
     )
     ap.add_argument(
         "-l",
@@ -812,7 +1060,14 @@ def main():
         "-p",
         "--primary",
         action="store_true",
-        help="only show primary sessions (no subagents)",
+        default=True,
+        help="only show primary sessions (no subagents; default)",
+    )
+    ap.add_argument(
+        "-s",
+        "--subagents",
+        action="store_true",
+        help="also show subagent sessions (dimmed)",
     )
     ap.add_argument(
         "--color",
@@ -829,28 +1084,96 @@ def main():
         help="auto-refresh every SEC seconds (default 2, min 0.5)",
     )
     ap.add_argument(
+        "-b",
+        "--plain",
+        action="store_true",
+        help="one-shot plain table (no TUI)",
+    )
+    ap.add_argument(
         "-i",
         "--interactive",
         action="store_true",
-        help="interactive mode: arrow keys + d/i/m actions",
+        help="interactive mode: arrow keys + d/i/m actions (default on a tty)",
     )
     args = ap.parse_args()
-    minutes = None if args.all else args.minutes
-
-    if args.interactive:
-        interactive(args)
-        return
-
+    minutes = None if args.all or args.minutes is None else args.minutes
+    window = args.minutes if args.minutes is not None else 15
+    primary_only = args.primary and not args.subagents
     color = color_enabled(args.color, sys.stdout.isatty())
 
+    interactive_mode = (
+        args.watch is None
+        and not args.plain
+        and sys.stdout.isatty()
+        and sys.stdin.isatty()
+    )
+    if (
+        args.interactive
+        and not args.plain
+        and args.watch is None
+        and not interactive_mode
+    ):
+        sys.exit("oc-sessions: -i needs a terminal (tty); use --plain")
+
+    if interactive_mode:
+        # An empty view is not worth a TUI (and would look hung): print the
+        # table with its hint and exit instead.
+        try:
+            rows, more = fetch(minutes, args.empty, args.limit, primary_only)
+            hidden_subs = False
+            if not rows and primary_only:
+                # Distinguish "DB has no sessions at all" from "the filter
+                # hides every session" before claiming the latter.
+                probe, _ = fetch(minutes, args.empty, 1, False)
+                hidden_subs = bool(probe)
+        except sqlite3.Error as e:
+            sys.exit(f"oc-sessions: {e}")
+        if not rows:
+            print(
+                render(
+                    rows,
+                    more,
+                    color,
+                    empty_hint(minutes, primary_only, hidden_subs=hidden_subs),
+                )
+            )
+            return
+        interactive(args, window)
+        return
+
     if args.watch is not None:
+        widths = None
+        layout_rows = []
+        sized_from_empty = True
         try:
             while True:
+                cols = shutil.get_terminal_size((140, 20)).columns
                 try:
                     rows, more = fetch(
-                        minutes, args.empty, args.limit, args.primary
+                        minutes, args.empty, args.limit, primary_only
                     )
-                    body = render(rows, more, color, empty_hint(minutes, args.primary))
+                    hidden_subs = False
+                    if not rows and primary_only:
+                        probe, _ = fetch(minutes, args.empty, 1, False)
+                        hidden_subs = bool(probe)
+                    if rows:
+                        # Never keep sizes derived from a temporarily empty
+                        # view: they would stay cramped for the whole run.
+                        layout_rows = rows
+                        if sized_from_empty:
+                            widths = None
+                            sized_from_empty = False
+                    if widths is None or widths["cols"] != cols:
+                        widths = layout(cols, layout_rows)
+                    body = render(
+                        rows,
+                        more,
+                        color,
+                        empty_hint(
+                            minutes, primary_only, hidden_subs=hidden_subs
+                        ),
+                        widths,
+                    )
                 except (sqlite3.Error, OSError) as e:
                     body = f"oc-sessions: db read failed, retrying: {e}"
                 sys.stdout.write("\x1b[2J\x1b[H" + body + "\n")
@@ -861,10 +1184,21 @@ def main():
         return
 
     try:
-        rows, more = fetch(minutes, args.empty, args.limit, args.primary)
+        rows, more = fetch(minutes, args.empty, args.limit, primary_only)
+        hidden_subs = False
+        if not rows and primary_only:
+            probe, _ = fetch(minutes, args.empty, 1, False)
+            hidden_subs = bool(probe)
     except sqlite3.Error as e:
         sys.exit(f"oc-sessions: {e}")
-    print(render(rows, more, color, empty_hint(minutes, args.primary)))
+    print(
+        render(
+            rows,
+            more,
+            color,
+            empty_hint(minutes, primary_only, hidden_subs=hidden_subs),
+        )
+    )
 
 
 if __name__ == "__main__":

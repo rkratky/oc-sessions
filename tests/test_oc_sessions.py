@@ -250,6 +250,28 @@ def run_pty(args, keys, root, extra_env=None, rows=30, cols=100, settle=0.7, fin
     return bytes(buf), alive, p.returncode
 
 
+class FakeScreen:
+    """Minimal curses screen: records writes into a character grid."""
+
+    def __init__(self, h, c, fill=" "):
+        self.h, self.c = h, c
+        text = (fill * (c // max(1, len(fill)) + 1))[:c]
+        self.grid = [[ch for ch in text] for _ in range(h)]
+
+    def getmaxyx(self):
+        return self.h, self.c
+
+    def addnstr(self, y, x, text, n, attr=0):
+        if y < 0 or y >= self.h:
+            return
+        for i, ch in enumerate(text[:n]):
+            if 0 <= x + i < self.c:
+                self.grid[y][x + i] = ch
+
+    def row(self, y, x, n):
+        return "".join(self.grid[y][x : x + n])
+
+
 class FixtureTest(unittest.TestCase):
     """Base: fresh fixture DB + stub CLI per test."""
 
@@ -434,6 +456,19 @@ class TestFetch(FixtureTest):
         rows, _ = mod.fetch(None, True, 100, primary_only=False)
         self.assertIn("ses_B1busy", {r["sid"] for r in rows})
 
+    def test_sub_flag_marks_children(self):
+        con = sqlite3.connect(self.db)
+        con.execute(
+            "UPDATE session_v2 SET parent_id = ? WHERE id = ?",
+            ("ses_A0idle", "ses_B1busy"),
+        )
+        con.commit()
+        con.close()
+        rows, _ = mod.fetch(None, True, 100, False)
+        by_sid = {r["sid"]: r for r in rows}
+        self.assertTrue(by_sid["ses_B1busy"]["sub"])
+        self.assertFalse(by_sid["ses_A0idle"]["sub"])
+
 
 class TestArgValidation(FixtureTest):
     def assert_rejected(self, *argv):
@@ -512,14 +547,128 @@ class TestArgValidation(FixtureTest):
 
 
 class TestTable(FixtureTest):
-    def test_layout_agent_wider(self):
-        # the full 30-char SESSION column costs 22 columns; at 80 cols
-        # AGENT=10 with MODEL/DIR hidden and TITLE=7; at 100 cols
-        # AGENT=16, MODEL=18, TITLE=3
-        self.assertEqual(mod.layout(140)["agent"], 20)
-        self.assertEqual(mod.layout(80)["agent"], 10)
-        self.assertEqual(mod.layout(80)["title"], 7)
-        self.assertEqual(mod.layout(100)["title"], 3)
+    def test_dir_label(self):
+        self.assertEqual(mod.dir_label("/a/b/proj/"), "proj")
+        self.assertEqual(mod.dir_label("/"), "/")
+        self.assertEqual(mod.dir_label(""), "-")
+
+    def test_layout_narrow_floor(self):
+        self.assertEqual(mod.layout(62, [])["state"], 6)
+        self.assertEqual(mod.layout(70, [])["title"], 0)  # no room after the floor
+
+    def test_layout_fits_longest_values(self):
+        rows = [
+            {
+                "state": "abandoned",
+                "agent": "challenger",
+                "model": "prov/" + "m" * 30,
+                "directory": "/a/b/proj",
+                "title": "a title",
+            }
+        ]
+        w = mod.layout(140, rows)
+        self.assertEqual(w["state"], 10)
+        self.assertEqual(w["agent"], 11)
+        self.assertGreaterEqual(w["title"], 8)
+
+    def test_title_floor_at_100_cols(self):
+        rows = [
+            {
+                "state": "idle",
+                "agent": "general",
+                "model": "prov/" + "m" * 80,
+                "directory": "/a/b/proj",
+                "title": "a title",
+            }
+        ]
+        w = mod.layout(100, rows)
+        self.assertGreaterEqual(w["title"], 8)
+        self.assertLessEqual(w["model"], 40)
+
+    def test_layout_reserves_model_need(self):
+        # a long DIR basename must not eat MODEL's floor: later columns'
+        # minimums are reserved before a column is granted more than its need
+        rows = [
+            {
+                "state": "idle",
+                "agent": "general",
+                "model": "openrouter/z-ai/glm-5.3-flash#default",
+                "directory": "/a/" + "d" * 22,
+                "title": "a title",
+                "last_ts": time.time() * 1000,
+                "sid": "ses_reserve",
+                "parent": None,
+                "sub": False,
+            }
+        ]
+        w = mod.layout(100, rows)
+        self.assertEqual(w["state"], 10)
+        self.assertEqual(w["agent"], 11)
+        self.assertGreaterEqual(w["dir"], 4)
+        self.assertLessEqual(w["dir"], 6)  # capped by its share
+        self.assertGreaterEqual(w["model"], 8)
+        self.assertGreaterEqual(w["title"], 8)
+        lines, _, _ = mod.table(rows, 0, 100, widths=w)
+        self.assertIn("MODEL", lines[0])
+        self.assertEqual(len(lines[0]), 100)  # header exactly cols wide
+        self.assertEqual(len(lines[2]), 100)  # row exactly cols wide
+
+    def test_frozen_widths_ignore_new_long_values(self):
+        rows, _ = mod.fetch(None, True, 100)
+        w = mod.layout(140, rows)
+        title_w = w["title"]
+        grown = [dict(r) for r in rows]
+        grown[0]["model"] = "x" * 200
+        grown[0]["title"] = "z" * 200
+        lines, _, _ = mod.table(grown, 0, 140, widths=w)
+        self.assertEqual(len({len(line) for line in lines[2 : 2 + len(grown)]}), 1)
+        self.assertEqual(w["title"], title_w)  # table() must not mutate widths
+        self.assertGreaterEqual(w["title"], 8)
+
+    def test_dir_column_has_last_segment_only(self):
+        rows, _ = mod.fetch(None, True, 100)
+        lines, _, _ = mod.table(rows, 0, 140)
+        text = "\n".join(lines)
+        self.assertIn("proj", text)
+        self.assertNotIn("oc-sessions-test-", text)  # the temp root segment
+
+    def test_header_token_is_hdr(self):
+        rows, _ = mod.fetch(None, True, 10)
+        _, styles, _ = mod.table(rows, 0, 140)
+        self.assertEqual(styles[0], "hdr")
+        self.assertEqual(styles[1], "chrome")
+
+    def test_subagent_rows_get_sub_tokens(self):
+        con = sqlite3.connect(self.db)
+        con.execute(
+            "UPDATE session_v2 SET parent_id = ? WHERE id = ?",
+            ("ses_A0idle", "ses_B1busy"),
+        )
+        con.commit()
+        con.close()
+        rows, _ = mod.fetch(None, True, 100)
+        _, styles, _ = mod.table(rows, 0, 140)
+        idx = 2 + [r["sid"] for r in rows].index("ses_B1busy")
+        self.assertEqual(styles[idx], "busy_sub")
+
+    def test_idle_subagent_row_is_dimmed(self):
+        con = sqlite3.connect(self.db)
+        con.execute(
+            "UPDATE session_v2 SET parent_id = ? WHERE id = ?",
+            ("ses_A0idle", "ses_G05pad"),
+        )
+        con.commit()
+        con.close()
+        rows, _ = mod.fetch(None, True, 100)
+        _, styles, _ = mod.table(rows, 0, 140)
+        idx = 2 + [r["sid"] for r in rows].index("ses_G05pad")
+        self.assertEqual(styles[idx], "idle_sub")
+
+    def test_line_chars_fallback(self):
+        ch = mod.line_chars("ascii")
+        self.assertEqual((ch["h"], ch["v"], ch["tl"], ch["tr"]), ("-", "|", "+", "+"))
+        ch = mod.line_chars("utf-8")
+        self.assertEqual((ch["h"], ch["v"], ch["tl"]), ("─", "│", "┌"))
 
     def test_tr_zero_width(self):
         self.assertEqual(mod.tr("abc", 0), "")
@@ -543,10 +692,9 @@ class TestTable(FixtureTest):
         self.assertEqual(styles[busy_idx], "busy")
         self.assertEqual(styles[stale_idx], "stale")
         self.assertEqual(styles[gone_idx], "abandoned")
-        # the STATE field is 6 wide: a 9-char state must truncate with the
-        # table's ellipsis-and-gutter convention, not abut the AGENT column
-        self.assertIn("aban… ", lines[gone_idx])
-        self.assertEqual(styles[0], "chrome")  # header
+        # the STATE column is wide enough for 'abandoned' now
+        self.assertIn("abandoned ", lines[gone_idx])
+        self.assertEqual(styles[0], "hdr")  # header
         self.assertEqual(styles[1], "chrome")  # header rule
         self.assertEqual(styles[-1], "chrome")  # summary
 
@@ -601,7 +749,7 @@ class TestEmptyState(FixtureTest):
         # must point at dropping the filter instead of -n 120
         self.assertEqual(
             mod.empty_hint(15, primary_only=True),
-            "no primary sessions in the last 15 min — try --all or drop -p",
+            "no primary sessions in the last 15 min — try --subagents",
         )
 
     def test_empty_hint_primary_tui(self):
@@ -610,6 +758,31 @@ class TestEmptyState(FixtureTest):
             mod.empty_hint(15, primary_only=True, tui=True),
             "no primary sessions in the last 15 min — press p to include subagents",
         )
+
+    def test_empty_hint_all_matrix(self):
+        # minutes=None is the all view: only a primary filter that is HIDING
+        # subagent rows may claim "no primary sessions"; a truly empty DB must
+        # still say "no sessions found".
+        cases = {
+            (False, False, False): "no sessions found",
+            (False, False, True): "no sessions found",
+            (False, True, False): "no sessions found",
+            (False, True, True): "no sessions found",
+            (True, False, False): "no sessions found",
+            (True, False, True): "no sessions found",
+            (True, True, False): "no primary sessions found — try --subagents",
+            (True, True, True): (
+                "no primary sessions found — press p to include subagents"
+            ),
+        }
+        for (primary, hidden, tui), want in cases.items():
+            with self.subTest(primary=primary, hidden=hidden, tui=tui):
+                self.assertEqual(
+                    mod.empty_hint(
+                        None, primary_only=primary, tui=tui, hidden_subs=hidden
+                    ),
+                    want,
+                )
 
     def test_empty_hint_tui(self):
         # in the TUI the remedy is the 'A' key, not a CLI flag
@@ -628,7 +801,7 @@ class TestEmptyState(FixtureTest):
 
     def test_cli_empty_window_shows_hint(self):
         p = subprocess.run(
-            [sys.executable, SCRIPT, "-n", "0", "--color", "never"],
+            [sys.executable, SCRIPT, "-n", "0", "--subagents", "--color", "never"],
             capture_output=True,
             text=True,
             env=make_env(self.root),
@@ -671,6 +844,42 @@ class TestColor(FixtureTest):
         self.assertNotIn(b"\x1b[36m", p.stdout)
         self.assertNotIn(b"\x1b[33m", p.stdout)
 
+    def test_plain_output_has_no_box_drawing(self):
+        # plain output stays ASCII for the borders (the table's "…" ellipsis
+        # is pre-existing and unrelated to line drawing)
+        p = self.run_cli("--plain", "--color", "never")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        text = p.stdout.decode()
+        for ch in "─│┌┐└┘":
+            self.assertNotIn(ch, text)
+
+    def test_header_is_bold_white(self):
+        p = self.run_cli("--plain", "--color", "always")
+        self.assertIn(b"\x1b[1;37m", p.stdout)
+
+    def test_subagent_rows_are_dimmed(self):
+        con = sqlite3.connect(self.db)
+        con.execute(
+            "UPDATE session_v2 SET parent_id = ? WHERE id = ?",
+            ("ses_A0idle", "ses_G05pad"),
+        )
+        con.commit()
+        con.close()
+        p = self.run_cli("--plain", "--subagents", "--color", "always")
+        self.assertIn(b"\x1b[2m", p.stdout)
+
+    def test_busy_subagent_is_cyan_not_bold(self):
+        con = sqlite3.connect(self.db)
+        con.execute(
+            "UPDATE session_v2 SET parent_id = ? WHERE id = ?",
+            ("ses_A0idle", "ses_B1busy"),
+        )
+        con.commit()
+        con.close()
+        p = self.run_cli("--plain", "--subagents", "--color", "always")
+        self.assertIn(b"\x1b[36m", p.stdout)
+        self.assertNotIn(b"\x1b[1;36m", p.stdout)  # no primary BUSY row is left
+
 
 class TestWatchLoop(FixtureTest):
     def test_watch_zero_keeps_looping(self):
@@ -705,10 +914,94 @@ class TestWatchLoop(FixtureTest):
         self.assertIn(b"db read failed, retrying", plain(out))
         self.assertGreaterEqual(out.count(b"\x1b[2J"), 3)
 
+    def test_watch_recovers_widths_after_empty_start(self):
+        # widths must not be frozen from a temporarily empty first frame
+        import tempfile
+
+        root = tempfile.mkdtemp(prefix="oc-sessions-watch-", dir="/tmp/opencode")
+        self.addCleanup(lambda: __import__("shutil").rmtree(root, True))
+        db_dir = os.path.join(root, ".local/share/opencode")
+        os.makedirs(db_dir, exist_ok=True)
+        db = os.path.join(db_dir, "opencode.db")
+        proj = os.path.join(root, "proj")
+        os.makedirs(proj)
+        con = sqlite3.connect(db)
+        con.executescript(SCHEMA)
+        con.commit()
+        con.close()
+
+        def add_session(_master=None, _proc=None):
+            con = sqlite3.connect(db)
+            now = int(time.time() * 1000)
+            con.execute(
+                "INSERT INTO session_v2 (id, project_id, slug, directory, title,"
+                " version, agent, model, time_created, time_updated)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (
+                    "ses_W1late",
+                    "proj_test",
+                    "slug-W1late",
+                    proj,
+                    "a later session with a long title",
+                    "1",
+                    "general",
+                    MODEL,
+                    now,
+                    now,
+                ),
+            )
+            con.commit()
+            con.close()
+
+        out, alive, rc = run_pty(
+            [sys.executable, SCRIPT, "--watch", "0.5", "--color", "never"],
+            keys=[add_session, 2.0],
+            root=root,
+        )
+        text = plain(out).decode()
+        last_frame = text[text.rfind("LAST") :]
+        self.assertIn("openrou", last_frame)  # MODEL was not stuck at 6 cols
+        self.assertNotIn("Traceback", text)
+
 
 class TestInteractive(FixtureTest):
     def iargs(self, *extra):
         return [sys.executable, SCRIPT, "-i", *extra]
+
+    def test_body_height(self):
+        self.assertEqual(mod.body_height(30, 2), 24)
+        self.assertEqual(mod.body_height(8, 2), 2)
+        self.assertEqual(mod.body_height(4, 2), 1)
+
+    def test_end_then_enter_launches_last_row(self):
+        out, alive, rc = run_pty(
+            self.iargs("--empty"), keys=[b"G", 0.4, b"\n", 1.2], root=self.root
+        )
+        log = read_stub_log(self.stub_log)
+        self.assertEqual(len(log), 1, f"expected one launch, got {log}")
+        self.assertEqual(log[0][1], "ses_F5old")  # oldest row is last in --all
+
+    def test_home_then_enter_launches_first_row(self):
+        out, alive, rc = run_pty(
+            self.iargs("--empty"),
+            keys=[b"G", 0.4, b"g", 0.4, b"\n", 1.2],
+            root=self.root,
+        )
+        log = read_stub_log(self.stub_log)
+        self.assertEqual(len(log), 1, f"expected one launch, got {log}")
+        self.assertEqual(log[0][1], "ses_B1busy")  # live row floats first in --all
+
+    def test_pagedown_moves_one_page_of_rows(self):
+        # at 12 terminal rows with 16 sessions: body = 12 - 4 - 2 = 6
+        out, alive, rc = run_pty(
+            self.iargs("--empty"),
+            keys=[b"\x1b[6~", 0.4, b"\n", 1.2],
+            root=self.root,
+            rows=12,
+        )
+        log = read_stub_log(self.stub_log)
+        self.assertEqual(len(log), 1, f"expected one launch, got {log}")
+        self.assertEqual(log[0][1], "ses_G07pad")  # 6 rows down from index 0
 
     def test_model_prompt_blocks_past_poll_timeout(self):
         # 'm' then hesitate >2s, then bare Enter: must cancel, never fire a
@@ -725,11 +1018,11 @@ class TestInteractive(FixtureTest):
 
     def test_model_input_keeps_variant(self):
         # typed 'provider/model#variant' must send variant as its own field.
-        # Post-fix row order is deterministic (newest first, ses_E4nomsg
-        # leads); 10 x j walks down to ses_A0idle at index 10.
+        # Post-fix row order is deterministic (all view, live-first):
+        # B1busy, I7clm, E4nomsg, G05..G12, A0idle at index 11.
         out, alive, rc = run_pty(
             self.iargs(),
-            keys=[b"jjjjjjjjjj", 0.4, b"m", 0.4, b"prov/mdl#v2\n", repaint, 0.8],
+            keys=[b"jjjjjjjjjjj", 0.4, b"m", 0.4, b"prov/mdl#v2\n", repaint, 0.8],
             root=self.root,
         )
         self.assertNotIn(b"Traceback", out)
@@ -746,13 +1039,13 @@ class TestInteractive(FixtureTest):
 
     def test_delete_confirm_blocks_past_poll_timeout(self):
         # 'd' then hesitate >2s, then 'y': confirmation must still be pending.
-        # the selected row is row 0 = ses_E4nomsg (newest since the LEFT JOIN)
+        # the selected row is row 0 = ses_B1busy (live-first in the all view)
         out, alive, rc = run_pty(
             self.iargs(), keys=[b"d", 2.6, b"y", repaint, 0.8], root=self.root
         )
         self.assertNotIn(b"Traceback", out)
         self.assertTrue(alive, "UI died after the delete")
-        self.assertIn(b"delete _E4nomsg: ok", plain(out))
+        self.assertIn(b"delete s_B1busy: ok", plain(out))
         log = read_stub_log(self.stub_log)
         self.assertEqual(len(log), 1, f"expected one delete call, got {log}")
         self.assertEqual(log[0][:2], ["api", "delete"])
@@ -807,30 +1100,112 @@ class TestInteractive(FixtureTest):
         self.assertNotIn(b"Traceback", out)
 
     def test_interactive_all_toggle(self):
-        # 'A' toggles the all-sessions view live: footer count grows and
-        # the live-first ordering puts the busy session above the row that
-        # used to be newest
-        out, alive, rc = run_pty(self.iargs(), keys=[b"A", 1.2], root=self.root)
-        plain_out = plain(out)
-        self.assertIn(b"showing all sessions", plain_out)
-        # the footer's 13->14 change is drawn as a single-digit patch, so
-        # b"14 shown" never appears on the wire; assert an all-view-only
-        # row instead (F5old is 2 h old, invisible in the window view)
-        self.assertIn(b"s_F5old", plain_out)
-        self.assertLess(
-            plain_out.rindex(b"s_B1busy"),  # live BUSY session id
-            plain_out.rindex(b"_E4nomsg"),  # previously-newest session id
+        # all is now the default; A switches to the last-15-min window
+        out, alive, rc = run_pty(
+            self.iargs(), keys=[b"A", repaint, 1.2], root=self.root
         )
+        plain_out = plain(out)
+        self.assertIn(b"showing last 15 min", plain_out)
+        last_frame = plain_out[plain_out.rfind(b"LAST") :]
+        self.assertNotIn(b"s_F5old", last_frame)
+        out, alive, rc = run_pty(
+            self.iargs(), keys=[b"A", repaint, 0.4, b"A", repaint, 1.2], root=self.root
+        )
+        plain_out = plain(out)
+        self.assertIn(b"all sessions", plain_out)
+        last_frame = plain_out[plain_out.rfind(b"LAST") :]
+        self.assertIn(b"s_F5old", last_frame)
+
+    def test_interactive_primary_toggle(self):
+        con = sqlite3.connect(self.db)
+        con.execute(
+            "UPDATE session_v2 SET parent_id = ? WHERE id = ?",
+            ("ses_A0idle", "ses_B1busy"),
+        )
+        con.commit()
+        con.close()
+        out, alive, rc = run_pty(
+            self.iargs(), keys=[b"p", repaint, 1.2], root=self.root
+        )
+        plain_out = plain(out)
+        self.assertIn(b"including subagents", plain_out)
+        last_frame = plain_out[plain_out.rfind(b"LAST") :]
+        self.assertIn(b"ses_B1busy", last_frame)
+
+    def test_interactive_is_default_on_tty(self):
+        out, alive, rc = run_pty(
+            [sys.executable, SCRIPT], keys=[0.8], root=self.root, cols=140
+        )
+        self.assertTrue(alive)
+        self.assertIn(b"q quit", plain(out))  # the TUI hint bar only exists in curses
+
+    def test_plain_flag_prints_table_once(self):
+        out, alive, rc = run_pty(
+            [sys.executable, SCRIPT, "--plain"], keys=[0.8], root=self.root
+        )
+        self.assertFalse(alive)
+        self.assertIn(b"shown", plain(out))
+        self.assertNotIn(b"q quit", plain(out))
+
+    def test_default_is_all_sessions(self):
+        p = subprocess.run(
+            [sys.executable, SCRIPT, "--plain", "--color", "never"],
+            capture_output=True,
+            text=True,
+            env=make_env(self.root),
+            timeout=30,
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("s_F5old", p.stdout)  # 2 h old: only visible in the all view
+
+    def test_primary_is_default_and_subagents_flag_includes(self):
+        con = sqlite3.connect(self.db)
+        con.execute(
+            "UPDATE session_v2 SET parent_id = ? WHERE id = ?",
+            ("ses_A0idle", "ses_B1busy"),
+        )
+        con.commit()
+        con.close()
+        p = subprocess.run(
+            [sys.executable, SCRIPT, "--plain", "--color", "never"],
+            capture_output=True,
+            text=True,
+            env=make_env(self.root),
+            timeout=30,
+        )
+        self.assertNotIn("ses_B1busy", p.stdout)
+        p = subprocess.run(
+            [sys.executable, SCRIPT, "--plain", "--subagents", "--color", "never"],
+            capture_output=True,
+            text=True,
+            env=make_env(self.root),
+            timeout=30,
+        )
+        self.assertIn("ses_B1busy", p.stdout)
+
+    def test_empty_view_does_not_enter_tui(self):
+        import tempfile
+
+        root = tempfile.mkdtemp(prefix="oc-sessions-none-", dir="/tmp/opencode")
+        self.addCleanup(lambda: __import__("shutil").rmtree(root, True))
+        db = os.path.join(root, ".local/share/opencode/opencode.db")
+        os.makedirs(os.path.dirname(db), exist_ok=True)
+        con = sqlite3.connect(db)
+        con.executescript(SCHEMA)
+        con.close()
+        out, alive, rc = run_pty([sys.executable, SCRIPT], keys=[0.8], root=root)
+        self.assertFalse(alive, "an empty view must not wait in curses")
+        self.assertIn(b"no sessions found", plain(out))
 
     def test_interactive_color_toggle_changes_output(self):
         # strong form: the actual color SGRs appear with --color always
         # and do not with --color never (never still emits \x1b[37m/40m
         # from A_REVERSE -- do not assert 'no SGRs at all')
         out_on, _, _ = run_pty(
-            self.iargs("--color", "always"), keys=[1.0], root=self.root
+            self.iargs("--color", "always"), keys=[b"j", 1.0], root=self.root
         )
         out_off, _, _ = run_pty(
-            self.iargs("--color", "never"), keys=[1.0], root=self.root
+            self.iargs("--color", "never"), keys=[b"j", 1.0], root=self.root
         )
         self.assertIn(b"\x1b[36m", out_on)
         self.assertIn(b"\x1b[33m", out_on)
@@ -838,17 +1213,61 @@ class TestInteractive(FixtureTest):
         self.assertNotIn(b"\x1b[33m", out_off)
 
     def test_no_color_env_disables_colors(self):
-        out_plain, _, _ = run_pty(self.iargs(), keys=[1.0], root=self.root)
+        out_plain, _, _ = run_pty(self.iargs(), keys=[b"j", 1.0], root=self.root)
         out_nc, _, _ = run_pty(
-            self.iargs(), keys=[1.0], root=self.root, extra_env={"NO_COLOR": "1"}
+            self.iargs(), keys=[b"j", 1.0], root=self.root, extra_env={"NO_COLOR": "1"}
         )
         self.assertIn(b"\x1b[36m", out_plain)  # auto on a tty colors BUSY
         self.assertNotIn(b"\x1b[36m", out_nc)
         self.assertNotIn(b"\x1b[33m", out_nc)
 
-    def test_help_bar_fits_at_130_cols(self):
-        # the compact bar fits at 130 columns, including the new keys
-        out, alive, rc = run_pty(self.iargs(), keys=[0.8], root=self.root, cols=130)
+    def test_interactive_uses_unicode_rules(self):
+        out, alive, rc = run_pty(self.iargs(), keys=[0.8], root=self.root)
+        self.assertIn("─".encode(), out)
+
+    def test_interactive_help_box_uses_unicode(self):
+        out, alive, rc = run_pty(self.iargs(), keys=[b"?", 0.8], root=self.root)
+        self.assertIn("┌".encode(), out)
+
+    def test_tui_chars_fallback_under_c_locale(self):
+        import locale
+
+        old = locale.setlocale(locale.LC_ALL)
+        try:
+            locale.setlocale(locale.LC_ALL, "C")
+            self.assertEqual(mod.tui_chars()["h"], "-")
+        finally:
+            locale.setlocale(locale.LC_ALL, old)
+
+    def test_interactive_ascii_fallback_in_c_locale(self):
+        out, alive, rc = run_pty(
+            self.iargs("--color", "never"),
+            keys=[b"?", 0.8],
+            root=self.root,
+            extra_env={"LC_ALL": "C", "LANG": "C"},
+        )
+        self.assertNotIn("─".encode(), out)
+        self.assertNotIn("┌".encode(), out)
+        self.assertIn(b"Home", plain(out))
+
+    def test_resize_relayouts_columns(self):
+        out, alive, rc = run_pty(
+            self.iargs(),
+            keys=[0.6, lambda m, p: repaint(m, p, rows=20, cols=62), 1.0],
+            root=self.root,
+        )
+        self.assertNotIn(b"Traceback", out)
+        self.assertTrue(alive)
+        # Scope to the POST-resize frame: at 62 columns there is no room for
+        # TITLE, so its header must disappear. The pre-resize frame is 100
+        # cols wide and could satisfy a naive width check on its own.
+        tail = plain(out)
+        tail = tail[tail.rfind(b"LAST") :]
+        self.assertNotIn(b"TITLE", tail)
+
+    def test_help_bar_fits_at_140_cols(self):
+        # the compact bar fits at 140 columns, including the new keys
+        out, alive, rc = run_pty(self.iargs(), keys=[0.8], root=self.root, cols=140)
         plain_out = plain(out)
         self.assertIn(b"q quit", plain_out)
         self.assertIn(b"A all", plain_out)
@@ -856,6 +1275,13 @@ class TestInteractive(FixtureTest):
         self.assertIn(b"p primary", plain_out)
         self.assertIn(b"int", plain_out)
         self.assertIn(b"del aband", plain_out)
+        self.assertIn(b"? help", plain_out)
+        # at 130 columns the quit pair must still be reachable: it is ordered
+        # before the long "del aband" pair so only the latter is dropped
+        out, alive, rc = run_pty(self.iargs(), keys=[0.8], root=self.root, cols=130)
+        plain_out = plain(out)
+        self.assertIn(b"q quit", plain_out)
+        self.assertNotIn(b"del aband", plain_out)
 
     def test_selection_is_white_on_blue(self):
         # the row under the interactive cursor: bold white text on a blue
@@ -907,6 +1333,109 @@ class TestInteractive(FixtureTest):
         plain_out = plain(out)
         self.assertIn(b"unverified", plain_out)
         self.assertIn(b"refresh failed", plain_out)
+
+    def test_tty_stdout_non_tty_stdin_falls_back_to_plain(self):
+        # default path: a tty stdout with redirected stdin must still print
+        # the table; only an explicit -i may fail
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+        p = subprocess.Popen(
+            [sys.executable, SCRIPT],
+            stdin=subprocess.DEVNULL,
+            stdout=slave,
+            stderr=slave,
+            env=make_env(self.root),
+            start_new_session=True,
+            close_fds=True,
+        )
+        os.close(slave)
+        buf = bytearray()
+        end = time.time() + 5
+        while time.time() < end:
+            r, _, _ = select.select([master], [], [], 0.05)
+            if r:
+                try:
+                    d = os.read(master, 65536)
+                except OSError:
+                    break
+                if not d:
+                    break
+                buf.extend(d)
+            elif p.poll() is not None:
+                break
+        os.close(master)
+        if p.poll() is None:
+            p.kill()
+        p.wait(2)
+        self.assertEqual(p.returncode, 0)
+        self.assertIn(b"shown", plain(bytes(buf)))
+
+    def test_screen_rows_pins_header_and_footer(self):
+        lines = ["HDR", "RULE"] + [f"row{i}" for i in range(20)] + ["RULE2", "SUM"]
+        styles = ["hdr", "chrome"] + [None] * 20 + ["chrome", "chrome"]
+        for sel, scroll in ((0, 0), (19, 10), (5, 3)):
+            top, body, footer, new_scroll, visible = mod.screen_rows(
+                lines, styles, 20, sel, scroll, 12
+            )
+            self.assertEqual([ln for ln, _ in top], ["HDR", "RULE"])
+            self.assertEqual([ln for ln, _ in footer], ["RULE2", "SUM"])
+            # 12 rows - header 2 - status/hint 2 - footer 2
+            self.assertEqual(visible, 6)
+            self.assertIn(f"row{sel}", [ln for ln, _ in body])
+
+    def test_screen_rows_footer_with_more_line(self):
+        lines = ["HDR", "RULE"] + [f"row{i}" for i in range(10)]
+        lines += ["MORE", "RULE2", "SUM"]
+        styles = ["hdr", "chrome"] + [None] * 10 + ["chrome"] * 3
+        _, _, footer, _, visible = mod.screen_rows(lines, styles, 10, 0, 0, 12)
+        self.assertEqual([ln for ln, _ in footer], ["MORE", "RULE2", "SUM"])
+        self.assertEqual(visible, 5)  # 12 - 4 - 3
+
+    def test_help_geometry_rejects_box_at_terminal_width(self):
+        # at exactly 49 columns the box is as wide as the terminal; put()
+        # bails at x >= c-1, so the right border would never be painted
+        self.assertIsNone(mod.help_geometry(24, 49))
+        self.assertIsNotNone(mod.help_geometry(24, 51))
+
+    def test_help_box_is_opaque(self):
+        # the help box must blank its interior, or the table behind it bleeds
+        # through the gaps between keys and descriptions
+        scr = FakeScreen(30, 100, "z-ai/glm-5.3-flash")
+        mod.draw_help(scr)
+        geo = mod.help_geometry(30, 100)
+        self.assertIsNotNone(geo)
+        top, left, width, height = geo
+        for y in range(top + 1, top + height - 1):
+            self.assertNotIn(
+                "z-ai", scr.row(y, left, width), f"table text bleeds through row {y}"
+            )
+        self.assertIn("Home/End", "\n".join("".join(r) for r in scr.grid))
+
+    def test_help_overlay_opens_and_closes(self):
+        out, alive, rc = run_pty(
+            self.iargs(),
+            keys=[b"?", repaint, 0.6, b"\x1b", repaint, 0.8],
+            root=self.root,
+            cols=140,
+        )
+        plain_out = plain(out)
+        self.assertIn(b"PgUp", plain_out)
+        self.assertIn(b"Home", plain_out)
+        self.assertTrue(alive, "Esc from help must return to the list, not quit")
+        self.assertIn(b"q quit", plain_out)  # hint bar is back
+        self.assertNotIn(b"Traceback", out)
+
+    def test_h_opens_help_too(self):
+        out, alive, rc = run_pty(
+            self.iargs(), keys=[b"h", repaint, 0.6, b"\x1b", 0.8], root=self.root
+        )
+        plain_out = plain(out)
+        self.assertIn(b"Home", plain_out)  # help-only text
+        self.assertTrue(alive)
+
+    def test_esc_on_list_quits(self):
+        out, alive, rc = run_pty(self.iargs(), keys=[b"\x1b", 0.8], root=self.root)
+        self.assertFalse(alive)
 
     def test_help_bar_never_clips_a_segment(self):
         # a key+description pair that does not fully fit is skipped whole: the
@@ -968,22 +1497,6 @@ class TestInteractive(FixtureTest):
         self.assertIn(b"discard 1 abandoned", plain(out))
         self.assertIn(b"cancelled", plain(out))
 
-    def test_interactive_primary_toggle(self):
-        con = sqlite3.connect(self.db)
-        con.execute(
-            "UPDATE session_v2 SET parent_id = ? WHERE id = ?",
-            ("ses_A0idle", "ses_B1busy"),
-        )
-        con.commit()
-        con.close()
-        out, alive, rc = run_pty(
-            self.iargs(), keys=[b"p", repaint, 1.2], root=self.root
-        )
-        plain_out = plain(out)
-        self.assertIn(b"primary only", plain_out)
-        last_frame = plain_out[plain_out.rfind(b"LAST") :]
-        self.assertNotIn(b"ses_B1busy", last_frame)
-
     def test_enter_launches_opencode(self):
         out, alive, rc = run_pty(self.iargs(), keys=[b"\n", 1.2], root=self.root)
         log = read_stub_log(self.stub_log)
@@ -1002,7 +1515,9 @@ class TestInteractive(FixtureTest):
         )
         con.commit()
         con.close()
-        out, alive, rc = run_pty(self.iargs(), keys=[b"\n", 1.2], root=self.root)
+        out, alive, rc = run_pty(
+            self.iargs(), keys=[b"jj", 0.4, b"\n", 1.2], root=self.root
+        )
         self.assertIn(b"cannot enter", plain(out))
         self.assertFalse(alive)
         self.assertNotEqual(rc, 0, "a failed launch must exit non-zero")
@@ -1034,7 +1549,9 @@ class TestInteractive(FixtureTest):
         )
         con.commit()
         con.close()
-        out, alive, rc = run_pty(self.iargs(), keys=[b"\n", 1.2], root=self.root)
+        out, alive, rc = run_pty(
+            self.iargs("--subagents"), keys=[b"jj", 0.4, b"\n", 1.2], root=self.root
+        )
         log = read_stub_log(self.stub_log)
         self.assertEqual(len(log), 1, f"expected one launch, got {log}")
         argv = log[0]
@@ -1053,7 +1570,9 @@ class TestInteractive(FixtureTest):
         )
         con.commit()
         con.close()
-        out, alive, rc = run_pty(self.iargs(), keys=[b"\n", 1.2], root=self.root)
+        out, alive, rc = run_pty(
+            self.iargs("--subagents"), keys=[b"jj", 0.4, b"\n", 1.2], root=self.root
+        )
         log = read_stub_log(self.stub_log)
         self.assertEqual(len(log), 1, f"expected one launch, got {log}")
         argv = log[0]
