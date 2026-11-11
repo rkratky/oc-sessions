@@ -11,15 +11,18 @@ OpenCode database or issues real API calls.
 """
 
 import ast
+import contextlib
 import fcntl
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import pty
 import re
 import select
 import signal
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -75,6 +78,8 @@ def build_fixture(root):
     """Create <root>/.local/share/opencode/opencode.db with known sessions."""
     db_dir = os.path.join(root, ".local/share/opencode")
     os.makedirs(db_dir, exist_ok=True)
+    proj = os.path.join(root, "proj")
+    os.makedirs(proj, exist_ok=True)
     db = os.path.join(db_dir, "opencode.db")
     con = __import__("sqlite3").connect(db)
     con.executescript(SCHEMA)
@@ -89,7 +94,7 @@ def build_fixture(root):
                 sid,
                 "proj_test",
                 "slug-" + sid[-6:],
-                "/tmp/proj",
+                proj,
                 title,
                 "1",
                 "general",
@@ -351,6 +356,9 @@ class TestFetch(FixtureTest):
         self.assertEqual(len(rows), 3)
         _, rows, more = self.rows_by_sid(None, True, 1000)
         self.assertEqual(more, 0)
+        _, rows, more = self.rows_by_sid(None, True, 0)
+        self.assertEqual(len(rows), 16)
+        self.assertEqual(more, 0)
 
     def test_stale_claimed_vs_abandoned(self):
         # a stalled turn with a live claim will be auto-resumed by opencode
@@ -413,6 +421,19 @@ class TestFetch(FixtureTest):
         ts = [r["last_ts"] for r in rows]
         self.assertEqual(ts, sorted(ts, reverse=True))
 
+    def test_primary_only_filter(self):
+        con = sqlite3.connect(self.db)
+        con.execute(
+            "UPDATE session_v2 SET parent_id = ? WHERE id = ?",
+            ("ses_A0idle", "ses_B1busy"),
+        )
+        con.commit()
+        con.close()
+        rows, _ = mod.fetch(None, True, 100, primary_only=True)
+        self.assertNotIn("ses_B1busy", {r["sid"] for r in rows})
+        rows, _ = mod.fetch(None, True, 100, primary_only=False)
+        self.assertIn("ses_B1busy", {r["sid"] for r in rows})
+
 
 class TestArgValidation(FixtureTest):
     def assert_rejected(self, *argv):
@@ -433,8 +454,27 @@ class TestArgValidation(FixtureTest):
     def test_negative_limit_rejected(self):
         self.assert_rejected("-l", "-5")
 
-    def test_zero_limit_rejected(self):
-        self.assert_rejected("-l", "0")
+    def test_zero_limit_accepted(self):
+        p = subprocess.run(
+            [sys.executable, SCRIPT, "-l", "0", "--color", "never"],
+            capture_output=True,
+            text=True,
+            env=make_env(self.root),
+            timeout=30,
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_zero_limit_means_all(self):
+        p = subprocess.run(
+            [sys.executable, SCRIPT, "--all", "--empty", "-l", "0", "--color", "never"],
+            capture_output=True,
+            text=True,
+            env=make_env(self.root),
+            timeout=30,
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("16 shown", p.stdout)
+        self.assertNotIn("more (raise", p.stdout)
 
     def test_negative_minutes_rejected(self):
         self.assert_rejected("-n", "-5")
@@ -451,15 +491,35 @@ class TestArgValidation(FixtureTest):
     def test_color_flag_validated(self):
         self.assert_rejected("--color", "bogus")
 
+    def test_primary_flag_hides_children(self):
+        con = sqlite3.connect(self.db)
+        con.execute(
+            "UPDATE session_v2 SET parent_id = ? WHERE id = ?",
+            ("ses_A0idle", "ses_B1busy"),
+        )
+        con.commit()
+        con.close()
+        p = subprocess.run(
+            [sys.executable, SCRIPT, "--all", "--primary", "--color", "never"],
+            capture_output=True,
+            text=True,
+            env=make_env(self.root),
+            timeout=30,
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn("ses_B1busy", p.stdout)
+        self.assertIn("ses_A0idle", p.stdout)
+
 
 class TestTable(FixtureTest):
     def test_layout_agent_wider(self):
-        # agent column widened at the expense of title; the title must
-        # still survive at the canonical 80-column terminal
+        # the full 30-char SESSION column costs 22 columns; at 80 cols
+        # AGENT=10 with MODEL/DIR hidden and TITLE=7; at 100 cols
+        # AGENT=16, MODEL=18, TITLE=3
         self.assertEqual(mod.layout(140)["agent"], 20)
-        self.assertEqual(mod.layout(80)["agent"], 16)
-        self.assertEqual(mod.layout(80)["title"], 5)
-        self.assertEqual(mod.layout(100)["title"], 7)
+        self.assertEqual(mod.layout(80)["agent"], 10)
+        self.assertEqual(mod.layout(80)["title"], 7)
+        self.assertEqual(mod.layout(100)["title"], 3)
 
     def test_tr_zero_width(self):
         self.assertEqual(mod.tr("abc", 0), "")
@@ -500,6 +560,83 @@ class TestTable(FixtureTest):
         self.assertTrue(truncated, "expected truncated cells in fixture output")
         for line in truncated:
             self.assertIn("… ", line)
+
+    def test_full_session_id_in_table(self):
+        rows, _ = mod.fetch(None, True, 100)
+        lines, _, _ = mod.table(rows, 0, 140)
+        data = lines[2 : 2 + len(rows)]
+        self.assertTrue(data)
+        self.assertEqual(len({len(line) for line in data}), 1)
+        self.assertIn("ses_A0idle", "\n".join(data))
+
+    def test_long_session_id_is_truncated(self):
+        rows, _ = mod.fetch(None, True, 100)
+        rows[0]["sid"] = "ses_" + "x" * 40
+        lines, _, _ = mod.table(rows, 0, 140)
+        data = lines[2 : 2 + len(rows)]
+        self.assertEqual(len({len(line) for line in data}), 1)
+
+
+class TestEmptyState(FixtureTest):
+    def test_empty_hint_window(self):
+        # the default window with no activity must explain itself instead of
+        # looking like a broken/empty tool
+        self.assertEqual(
+            mod.empty_hint(15),
+            "no sessions in the last 15 min — try --all or -n 120",
+        )
+
+    def test_empty_hint_all(self):
+        self.assertEqual(mod.empty_hint(None), "no sessions found")
+
+    def test_empty_hint_wide_window(self):
+        # already at/over the suggested window: only --all can widen further
+        self.assertEqual(
+            mod.empty_hint(120),
+            "no sessions in the last 120 min — try --all",
+        )
+
+    def test_empty_hint_primary_cli(self):
+        # -p narrows the view; widening the window will not help, so the hint
+        # must point at dropping the filter instead of -n 120
+        self.assertEqual(
+            mod.empty_hint(15, primary_only=True),
+            "no primary sessions in the last 15 min — try --all or drop -p",
+        )
+
+    def test_empty_hint_primary_tui(self):
+        # in the TUI the remedy is the 'p' key, not a CLI flag
+        self.assertEqual(
+            mod.empty_hint(15, primary_only=True, tui=True),
+            "no primary sessions in the last 15 min — press p to include subagents",
+        )
+
+    def test_empty_hint_tui(self):
+        # in the TUI the remedy is the 'A' key, not a CLI flag
+        self.assertEqual(
+            mod.empty_hint(15, tui=True),
+            "no sessions in the last 15 min — press A for all",
+        )
+
+    def test_empty_table_shows_hint(self):
+        lines, styles, _ = mod.table([], 0, 140, mod.empty_hint(15))
+        text = "\n".join(lines)
+        self.assertIn("no sessions in the last 15 min", text)
+        self.assertIn("--all", text)
+        self.assertIn("-n 120", text)
+        self.assertEqual(styles[2], "chrome")  # hint line, not a data row
+
+    def test_cli_empty_window_shows_hint(self):
+        p = subprocess.run(
+            [sys.executable, SCRIPT, "-n", "0", "--color", "never"],
+            capture_output=True,
+            text=True,
+            env=make_env(self.root),
+            timeout=30,
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("no sessions in the last 0 min", p.stdout)
+        self.assertIn("--all", p.stdout)
 
 
 class TestColor(FixtureTest):
@@ -709,15 +846,16 @@ class TestInteractive(FixtureTest):
         self.assertNotIn(b"\x1b[36m", out_nc)
         self.assertNotIn(b"\x1b[33m", out_nc)
 
-    def test_help_bar_whole_words_fit_at_130_cols(self):
-        # whole words (interrupt, delete, refresh); the full bar
-        # fits on a wide terminal and truncates gracefully on narrow ones
+    def test_help_bar_fits_at_130_cols(self):
+        # the compact bar fits at 130 columns, including the new keys
         out, alive, rc = run_pty(self.iargs(), keys=[0.8], root=self.root, cols=130)
-        self.assertIn(b"q quit", plain(out))
-        self.assertIn(b"A all", plain(out))
-        self.assertIn(b"interrupt", plain(out))
-        self.assertIn(b"del", plain(out))
-        self.assertIn(b"del abandoned", plain(out))
+        plain_out = plain(out)
+        self.assertIn(b"q quit", plain_out)
+        self.assertIn(b"A all", plain_out)
+        self.assertIn(b"Enter open", plain_out)
+        self.assertIn(b"p primary", plain_out)
+        self.assertIn(b"int", plain_out)
+        self.assertIn(b"del aband", plain_out)
 
     def test_selection_is_white_on_blue(self):
         # the row under the interactive cursor: bold white text on a blue
@@ -771,12 +909,16 @@ class TestInteractive(FixtureTest):
         self.assertIn(b"refresh failed", plain_out)
 
     def test_help_bar_never_clips_a_segment(self):
-        # a segment that does not fully fit is skipped whole: the old
-        # behaviour clipped "q quit" into "q q" at 120 cols
+        # a key+description pair that does not fully fit is skipped whole: the
+        # old behaviour clipped "q quit" into "q q" at 120 cols, and a bare key
+        # ("D") could be left without its description
         out, alive, rc = run_pty(self.iargs(), keys=[0.8], root=self.root, cols=120)
         plain_out = plain(out)
-        self.assertIn(b"D del abandoned", plain_out)
+        self.assertIn(b"A all", plain_out)
+        self.assertNotIn(b"del aband", plain_out)
         self.assertNotIn(b"q q", plain_out)
+        self.assertNotIn("A all · D".encode(), plain_out)
+        self.assertNotIn("· D".encode(), plain_out)
 
     def test_bulk_discard_prompt_survives_80_cols(self):
         out, alive, rc = run_pty(
@@ -825,6 +967,107 @@ class TestInteractive(FixtureTest):
         self.assertEqual(read_stub_log(self.stub_log), [])
         self.assertIn(b"discard 1 abandoned", plain(out))
         self.assertIn(b"cancelled", plain(out))
+
+    def test_interactive_primary_toggle(self):
+        con = sqlite3.connect(self.db)
+        con.execute(
+            "UPDATE session_v2 SET parent_id = ? WHERE id = ?",
+            ("ses_A0idle", "ses_B1busy"),
+        )
+        con.commit()
+        con.close()
+        out, alive, rc = run_pty(
+            self.iargs(), keys=[b"p", repaint, 1.2], root=self.root
+        )
+        plain_out = plain(out)
+        self.assertIn(b"primary only", plain_out)
+        last_frame = plain_out[plain_out.rfind(b"LAST") :]
+        self.assertNotIn(b"ses_B1busy", last_frame)
+
+    def test_enter_launches_opencode(self):
+        out, alive, rc = run_pty(self.iargs(), keys=[b"\n", 1.2], root=self.root)
+        log = read_stub_log(self.stub_log)
+        self.assertEqual(len(log), 1, f"expected one launch, got {log}")
+        argv = log[0]
+        self.assertEqual(argv[0], "-s")
+        self.assertTrue(argv[1].startswith("ses_"))
+        self.assertEqual(argv[2], os.path.join(self.root, "proj"))
+        self.assertFalse(alive, "oc-sessions should exit after launching opencode")
+
+    def test_enter_missing_directory_errors(self):
+        con = sqlite3.connect(self.db)
+        con.execute(
+            "UPDATE session_v2 SET directory = ? WHERE id = ?",
+            ("/nonexistent/xyz", "ses_E4nomsg"),
+        )
+        con.commit()
+        con.close()
+        out, alive, rc = run_pty(self.iargs(), keys=[b"\n", 1.2], root=self.root)
+        self.assertIn(b"cannot enter", plain(out))
+        self.assertFalse(alive)
+        self.assertNotEqual(rc, 0, "a failed launch must exit non-zero")
+
+    def test_enter_missing_opencode_errors(self):
+        empty_bin = os.path.join(self.root, "emptybin")
+        os.makedirs(empty_bin, exist_ok=True)
+        out, alive, rc = run_pty(
+            self.iargs(),
+            keys=[b"\n", 1.2],
+            root=self.root,
+            extra_env={"PATH": empty_bin},
+        )
+        self.assertIn(b"cannot launch opencode", plain(out))
+        self.assertFalse(alive)
+        self.assertNotEqual(rc, 0, "a failed launch must exit non-zero")
+
+    def test_enter_on_child_launches_parent(self):
+        parent_dir = os.path.join(self.root, "parent-proj")
+        os.makedirs(parent_dir, exist_ok=True)
+        con = sqlite3.connect(self.db)
+        con.execute(
+            "UPDATE session_v2 SET parent_id = ? WHERE id = ?",
+            ("ses_A0idle", "ses_E4nomsg"),
+        )
+        con.execute(
+            "UPDATE session_v2 SET directory = ? WHERE id = ?",
+            (parent_dir, "ses_A0idle"),
+        )
+        con.commit()
+        con.close()
+        out, alive, rc = run_pty(self.iargs(), keys=[b"\n", 1.2], root=self.root)
+        log = read_stub_log(self.stub_log)
+        self.assertEqual(len(log), 1, f"expected one launch, got {log}")
+        argv = log[0]
+        self.assertEqual(argv[0], "-s")
+        self.assertEqual(argv[1], "ses_A0idle")
+        self.assertEqual(argv[2], parent_dir)
+        self.assertFalse(alive)
+
+    def test_enter_on_child_with_missing_parent_uses_child(self):
+        # a child whose parent row is gone must not mix the parent's sid with
+        # the child's directory: fall back to the child's own sid + directory
+        con = sqlite3.connect(self.db)
+        con.execute(
+            "UPDATE session_v2 SET parent_id = ? WHERE id = ?",
+            ("ses_ZZmissing", "ses_E4nomsg"),
+        )
+        con.commit()
+        con.close()
+        out, alive, rc = run_pty(self.iargs(), keys=[b"\n", 1.2], root=self.root)
+        log = read_stub_log(self.stub_log)
+        self.assertEqual(len(log), 1, f"expected one launch, got {log}")
+        argv = log[0]
+        self.assertEqual(argv[0], "-s")
+        self.assertEqual(argv[1], "ses_E4nomsg")
+        self.assertEqual(argv[2], os.path.join(self.root, "proj"))
+        self.assertFalse(alive)
+
+    def test_launch_missing_directory_errors(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            mod.launch({"sid": "ses_x", "parent": None, "directory": None})
+        self.assertIn("cannot enter", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
 
 
 if __name__ == "__main__":

@@ -33,33 +33,21 @@ YELLOW = "\x1b[33m"  # busy? (deliberately not bold: subdued)
 DIM_YELLOW = "\x1b[2;33m"  # abandoned (certainly dead: dimmer still)
 DIM = "\x1b[2m"  # abandoned without colors
 
-# Help bar as (text, is_key) segments: keys render bold, separators and
-# descriptions render dim.
+# Help bar as (keys, description) pairs: keys render bold, descriptions dim.
+# A pair is drawn atomically so a key never appears without its description.
 HINT_SEGS = (
-    ("↑↓", True),
-    ("/", False),
-    ("jk", True),
-    (" select · ", False),
-    ("PgUp", True),
-    ("/", False),
-    ("PgDn", True),
-    (" page · ", False),
-    ("d", True),
-    (" del · ", False),
-    ("i", True),
-    (" interrupt · ", False),
-    ("m", True),
-    (" model · ", False),
-    ("r", True),
-    (" refresh · ", False),
-    ("a", True),
-    (" auto-refresh · ", False),
-    ("A", True),
-    (" all · ", False),
-    ("D", True),
-    (" del abandoned · ", False),
-    ("q", True),
-    (" quit", False),
+    (("↑↓", "/", "jk"), " select · "),
+    (("PgUp", "/", "PgDn"), " page · "),
+    (("Enter",), " open · "),
+    (("d",), " del · "),
+    (("i",), " int · "),
+    (("m",), " model · "),
+    (("p",), " primary · "),
+    (("r",), " refr · "),
+    (("a",), " auto · "),
+    (("A",), " all · "),
+    (("D",), " del aband · "),
+    (("q",), " quit"),
 )
 
 
@@ -137,7 +125,34 @@ def state_of(turn_type, turn_ts, now_ms, claimed):
     return "busy?" if claimed else "abandoned"
 
 
-def fetch(minutes, include_empty, limit):
+def empty_hint(minutes, primary_only=False, tui=False):
+    # Explain an empty view instead of leaving the user wondering whether the
+    # tool is broken. --all has no window to widen, so it gets a plain message.
+    # The remedy differs by context: the TUI has keys, the CLI has flags, and
+    # a primary-only filter is not fixed by widening the window.
+    if minutes is None:
+        return "no sessions found"
+    if primary_only:
+        if tui:
+            return (
+                f"no primary sessions in the last {minutes:g} min"
+                " — press p to include subagents"
+            )
+        return (
+            f"no primary sessions in the last {minutes:g} min"
+            " — try --all or drop -p"
+        )
+    if tui:
+        return f"no sessions in the last {minutes:g} min — press A for all"
+    hint = f"no sessions in the last {minutes:g} min"
+    if minutes < 120:
+        hint += " — try --all or -n 120"
+    else:
+        hint += " — try --all"
+    return hint
+
+
+def fetch(minutes, include_empty, limit, primary_only=False):
     if not os.path.exists(DB):
         # sqlite3.Error, so the --watch loop and curses refetch() can keep
         # the UI alive; the one-shot path in main() turns it into the exit
@@ -157,10 +172,15 @@ def fetch(minutes, include_empty, limit):
               ON x.session_id = s.id
             LEFT JOIN session_message m ON m.session_id = x.session_id AND m.seq = x.ms
         """
+        where = []
         params = []
         if minutes is not None:
-            q += " WHERE COALESCE(m.time_created, s.time_created) >= ?"
+            where.append("COALESCE(m.time_created, s.time_created) >= ?")
             params.append(int((time.time() - minutes * 60) * 1000))
+        if primary_only:
+            where.append("s.parent_id IS NULL")
+        if where:
+            q += " WHERE " + " AND ".join(where)
         q += " ORDER BY COALESCE(m.time_created, s.time_created) DESC, s.id"
         rows = cur.execute(q, params).fetchall()
         # Latest turn-relevant row per session decides the state column.
@@ -216,17 +236,26 @@ def fetch(minutes, include_empty, limit):
         # --all view: live sessions (in-progress or stalled turn) float to
         # the top, then everything else stays newest-first (stable sort).
         out.sort(key=lambda r: r["state"] not in ("BUSY", "busy?"))
-    return out[:limit], max(0, len(out) - len(out[:limit]))
+    if limit == 0:
+        return out, 0
+    return out[:limit], max(0, len(out) - limit)
 
 
 def layout(cols):
     # Column widths that keep every rendered line within the terminal width.
-    # Fixed overhead: LAST 9 + AGE 5 + gap 2 + STATE 6 + PARENT 10 + SESSION 8
-    # = 40. TITLE gets the remainder minus a 1-char gap; width 0 hides it
-    # (only TITLE and DIR can hide). Practical floor: 74 columns, below
-    # which the compact fallback still overflows under 66.
-    base = 40
-    for agent, model, dire in ((20, 40, 22), (20, 30, 14), (18, 24, 10), (16, 18, 0)):
+    # Fixed overhead: LAST 9 + AGE 5 + gap 2 + STATE 6 + PARENT 10 + SESSION 30
+    # = 62. TITLE gets the remainder minus a 1-char gap; width 0 hides it
+    # (only TITLE and DIR can hide). Practical floor: 62 columns, below
+    # which the compact fallback still overflows.
+    base = 62
+    for agent, model, dire in (
+        (20, 40, 22),
+        (20, 30, 14),
+        (18, 24, 10),
+        (16, 18, 0),
+        (10, 0, 0),
+        (0, 0, 0),
+    ):
         room = cols - base - agent - model - dire
         if room >= 7 or (dire == 0 and room >= 0):
             return dict(
@@ -235,10 +264,10 @@ def layout(cols):
                 dir=dire,
                 title=max(0, room - 1) if room >= 3 else 0,
             )
-    return dict(agent=10, model=16, dir=0, title=0)
+    return dict(agent=0, model=0, dir=0, title=0)
 
 
-def table(rows, more, cols):
+def table(rows, more, cols, hint=None):
     # Plain-text table shared by the ANSI renderer and the curses UI.
     # Returns (lines, style_tokens, busy_count); tokens: None (plain),
     # "chrome" (header/rules/footer/new rows), "busy" (BUSY row),
@@ -254,7 +283,7 @@ def table(rows, more, cols):
         return (
             f"{last:<9}{age:>5}  {tr(state, 5):<6}"
             f"{cell(agent, w['agent'])}{cell(model, w['model'])}{cell(dire, w['dir'])}"
-            f"{parent:>8}  {cell(title, w['title'])}{' ' if w['title'] else ''}{sess}"
+            f"{parent:>8}  {cell(title, w['title'])}{' ' if w['title'] else ''}{sess[:30]:<30}"
         )
 
     hdr = assemble(
@@ -270,6 +299,9 @@ def table(rows, more, cols):
     )
     lines = [hdr, "-" * min(len(hdr), cols)]
     styles = ["chrome", "chrome"]
+    if not rows and hint:
+        lines.append(tr(hint, cols))
+        styles.append("chrome")
     busy = 0
     for r in rows:
         clock = datetime.fromtimestamp(r["last_ts"] / 1000).strftime("%H:%M:%S")
@@ -287,7 +319,7 @@ def table(rows, more, cols):
             dir_short,
             short(r["parent"]) if r["parent"] else "-",
             r["title"],
-            short(r["sid"]),
+            r["sid"],
         )
         lines.append(line)
         styles.append(
@@ -322,9 +354,9 @@ def color_enabled(mode, is_tty):
     return is_tty and not os.environ.get("NO_COLOR")
 
 
-def render(rows, more, color):
+def render(rows, more, color, hint=None):
     cols = shutil.get_terminal_size((140, 20)).columns
-    lines, styles, _ = table(rows, more, cols)
+    lines, styles, _ = table(rows, more, cols, hint)
     out = []
     for line, st in zip(lines, styles):
         if st == "busy":
@@ -389,6 +421,57 @@ def claim_exists(sid):
     return bool(row and row[0] is not None)
 
 
+def parent_directory(sid):
+    if not os.path.exists(DB):
+        return None
+    try:
+        con = sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=1)
+    except sqlite3.Error:
+        return None
+    try:
+        row = con.execute(
+            "SELECT directory FROM session_v2 WHERE id = ?", (sid,)
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    finally:
+        con.close()
+    return row[0] if row else None
+
+
+def launch(row):
+    # Replace this process with opencode so nothing lingers in the background.
+    # A child opens its parent; the user navigates to the subagent in the TUI.
+    # Returns False on any failure (the caller exits non-zero); on success
+    # execvp replaces the process, so the final return is unreachable.
+    sid = row["sid"]
+    directory = row["directory"]
+    if row["parent"]:
+        parent_dir = parent_directory(row["parent"])
+        if parent_dir:
+            sid = row["parent"]
+            directory = parent_dir
+        # else: the parent row is gone; fall back to the child's own sid+dir
+        # rather than mixing the parent's id with the child's directory.
+    if not directory:
+        print(
+            f"oc-sessions: cannot enter {directory!r}: no directory recorded",
+            file=sys.stderr,
+        )
+        return False
+    try:
+        os.chdir(directory)
+    except OSError as e:
+        print(f"oc-sessions: cannot enter {directory}: {e}", file=sys.stderr)
+        return False
+    try:
+        os.execvp("opencode", ["opencode", "-s", sid, directory])
+    except OSError as e:
+        print(f"oc-sessions: cannot launch opencode: {e}", file=sys.stderr)
+        return False
+    return True
+
+
 def interactive(args):
     if not sys.stdin.isatty():
         sys.exit("oc-sessions: -i needs a terminal (tty)")
@@ -436,6 +519,7 @@ def interactive(args):
             "sel": 0,
             "scroll": 0,
             "all": bool(args.all),
+            "primary": bool(args.primary),
             "auto": True,
             "status": "ready",
         }
@@ -443,7 +527,9 @@ def interactive(args):
         def refetch():
             minutes = None if state["all"] else args.minutes
             try:
-                rows, more = fetch(minutes, args.empty, args.limit)
+                rows, more = fetch(
+                    minutes, args.empty, args.limit, state["primary"]
+                )
             except (sqlite3.Error, OSError) as e:
                 # Transient read failure (corruption, vanished file): keep the
                 # current view alive instead of crashing the UI.
@@ -478,7 +564,16 @@ def interactive(args):
                     pass
                 stdscr.refresh()
                 return
-            lines, styles, _ = table(rows, state["more"], c)
+            lines, styles, _ = table(
+                rows,
+                state["more"],
+                c,
+                empty_hint(
+                    None if state["all"] else args.minutes,
+                    state["primary"],
+                    tui=True,
+                ),
+            )
             visible = max(1, h - 2)
             sel_line = 2 + sel if rows else 2
             if sel_line < state["scroll"]:
@@ -512,20 +607,18 @@ def interactive(args):
             status_attr = curses.color_pair(4) if pairs_ok else curses.A_REVERSE
             stdscr.addnstr(h - 2, 0, status.ljust(c)[: c - 1], c - 1, status_attr)
             x = 0
-            for text, is_key in HINT_SEGS:
+            for keys, desc in HINT_SEGS:
+                text = "".join(keys) + desc
                 if x + len(text) > c - 1:
-                    break  # a segment that does not fully fit is skipped whole
+                    break  # a key+description pair that does not fit is skipped whole
                 try:
-                    stdscr.addnstr(
-                        h - 1,
-                        x,
-                        text,
-                        len(text),
-                        curses.A_BOLD if is_key else curses.A_DIM,
-                    )
+                    for key in keys:
+                        stdscr.addnstr(h - 1, x, key, len(key), curses.A_BOLD)
+                        x += len(key)
+                    stdscr.addnstr(h - 1, x, desc, len(desc), curses.A_DIM)
+                    x += len(desc)
                 except curses.error:
                     break  # ambiguous-width glyphs can overflow; drop the rest
-                x += len(text)
             stdscr.refresh()
 
         refetch()
@@ -566,6 +659,14 @@ def interactive(args):
                     else f"showing last {args.minutes:g} min"
                 )
                 refetch()
+            elif k == ord("p"):
+                state["primary"] = not state["primary"]
+                state["status"] = (
+                    "primary only" if state["primary"] else "including subagents"
+                )
+                refetch()
+            elif k in (curses.KEY_ENTER, 10, 13) and n:
+                return state["rows"][state["sel"]]
             elif n == 0:
                 state["status"] = "no sessions in view"
             elif k == ord("d"):
@@ -657,8 +758,11 @@ def interactive(args):
                     else:
                         state["status"] = "cancelled"
                     state["modal"] = False
+        return None
 
-    curses.wrapper(main)
+    row = curses.wrapper(main)
+    if row and not launch(row):
+        sys.exit(1)
 
 
 def nonneg_float(text):
@@ -668,10 +772,10 @@ def nonneg_float(text):
     return v
 
 
-def pos_int(text):
+def nonneg_int(text):
     v = int(text)
-    if v < 1:
-        raise argparse.ArgumentTypeError("must be >= 1")
+    if v < 0:
+        raise argparse.ArgumentTypeError("must be >= 0")
     return v
 
 
@@ -695,14 +799,20 @@ def main():
     ap.add_argument(
         "-l",
         "--limit",
-        type=pos_int,
+        type=nonneg_int,
         default=40,
-        help="max rows to display (default 40)",
+        help="max rows to display (0 = no limit)",
     )
     ap.add_argument(
         "--empty",
         action="store_true",
         help="also show sessions with no model pinned (fixtures/noise)",
+    )
+    ap.add_argument(
+        "-p",
+        "--primary",
+        action="store_true",
+        help="only show primary sessions (no subagents)",
     )
     ap.add_argument(
         "--color",
@@ -737,8 +847,10 @@ def main():
         try:
             while True:
                 try:
-                    rows, more = fetch(minutes, args.empty, args.limit)
-                    body = render(rows, more, color)
+                    rows, more = fetch(
+                        minutes, args.empty, args.limit, args.primary
+                    )
+                    body = render(rows, more, color, empty_hint(minutes, args.primary))
                 except (sqlite3.Error, OSError) as e:
                     body = f"oc-sessions: db read failed, retrying: {e}"
                 sys.stdout.write("\x1b[2J\x1b[H" + body + "\n")
@@ -749,10 +861,10 @@ def main():
         return
 
     try:
-        rows, more = fetch(minutes, args.empty, args.limit)
+        rows, more = fetch(minutes, args.empty, args.limit, args.primary)
     except sqlite3.Error as e:
         sys.exit(f"oc-sessions: {e}")
-    print(render(rows, more, color))
+    print(render(rows, more, color, empty_hint(minutes, args.primary)))
 
 
 if __name__ == "__main__":
