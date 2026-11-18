@@ -3,7 +3,7 @@
 # Read-only DB queries; actions (delete/interrupt/model) go through `opencode api`.
 #
 # Examples:
-#   oc-sessions              # interactive: all sessions, primary only
+#   oc-sessions              # interactive: all sessions (no row limit), primary only
 #   oc-sessions -n 120       # interactive, sessions active in the last 2 hours
 #   oc-sessions --subagents  # include subagent sessions (dimmed)
 #   oc-sessions --plain      # one-shot plain table (scripts/pipes)
@@ -204,6 +204,15 @@ def empty_hint(minutes, primary_only=False, tui=False, hidden_subs=False):
     return hint
 
 
+def resolve_limit(limit, interactive):
+    # Interactive browsing is for exploring the whole list, so its default is
+    # unlimited. One-shot/watch output keeps a cap so it does not flood a pipe
+    # or a terminal. An explicit -l always wins in both modes.
+    if limit is not None:
+        return limit
+    return 0 if interactive else 40
+
+
 def fetch(minutes, include_empty, limit, primary_only=False):
     if not os.path.exists(DB):
         # sqlite3.Error, so the --watch loop and curses refetch() can keep
@@ -289,7 +298,7 @@ def fetch(minutes, include_empty, limit, primary_only=False):
         # --all view: live sessions (in-progress or stalled turn) float to
         # the top, then everything else stays newest-first (stable sort).
         out.sort(key=lambda r: r["state"] not in ("BUSY", "busy?"))
-    if limit == 0:
+    if not limit:
         return out, 0
     return out[:limit], max(0, len(out) - limit)
 
@@ -659,6 +668,7 @@ def interactive(args, window=15):
     glyphs = tui_chars()
     os.environ.setdefault("ESCDELAY", "80")  # snappy Esc
     use_color = color_enabled(args.color, sys.stdout.isatty())
+    limit = resolve_limit(args.limit, True)
 
     def prompt_model(stdscr, current):
         h, c = stdscr.getmaxyx()
@@ -709,9 +719,7 @@ def interactive(args, window=15):
         def refetch():
             minutes = None if state["all"] else state["window"]
             try:
-                rows, more = fetch(
-                    minutes, args.empty, args.limit, state["primary"]
-                )
+                rows, more = fetch(minutes, args.empty, limit, state["primary"])
             except (sqlite3.Error, OSError) as e:
                 # Transient read failure (corruption, vanished file): keep the
                 # current view alive instead of crashing the UI.
@@ -1048,8 +1056,9 @@ def main():
         "-l",
         "--limit",
         type=nonneg_int,
-        default=40,
-        help="max rows to display (0 = no limit)",
+        default=None,
+        help="max rows to display (0 = no limit; default: no limit in"
+        " interactive mode, 40 otherwise)",
     )
     ap.add_argument(
         "--empty",
@@ -1107,6 +1116,7 @@ def main():
         and sys.stdout.isatty()
         and sys.stdin.isatty()
     )
+    limit = resolve_limit(args.limit, interactive_mode)
     if (
         args.interactive
         and not args.plain
@@ -1119,7 +1129,7 @@ def main():
         # An empty view is not worth a TUI (and would look hung): print the
         # table with its hint and exit instead.
         try:
-            rows, more = fetch(minutes, args.empty, args.limit, primary_only)
+            rows, more = fetch(minutes, args.empty, limit, primary_only)
             hidden_subs = False
             if not rows and primary_only:
                 # Distinguish "DB has no sessions at all" from "the filter
@@ -1150,7 +1160,7 @@ def main():
                 cols = shutil.get_terminal_size((140, 20)).columns
                 try:
                     rows, more = fetch(
-                        minutes, args.empty, args.limit, primary_only
+                        minutes, args.empty, limit, primary_only
                     )
                     hidden_subs = False
                     if not rows and primary_only:
@@ -1184,7 +1194,7 @@ def main():
         return
 
     try:
-        rows, more = fetch(minutes, args.empty, args.limit, primary_only)
+        rows, more = fetch(minutes, args.empty, limit, primary_only)
         hidden_subs = False
         if not rows and primary_only:
             probe, _ = fetch(minutes, args.empty, 1, False)

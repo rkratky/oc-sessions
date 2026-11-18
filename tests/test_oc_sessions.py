@@ -15,6 +15,7 @@ import contextlib
 import fcntl
 import importlib.machinery
 import importlib.util
+import inspect
 import io
 import json
 import os
@@ -290,6 +291,39 @@ class FixtureTest(unittest.TestCase):
         mod.DB = self.db
         self.addCleanup(setattr, mod, "DB", self._old_db)
 
+    def add_sessions(self, n):
+        # The base fixture has 15 visible sessions (16 with --empty); extra
+        # rows push the view past the non-interactive default limit of 40.
+        con = sqlite3.connect(self.db)
+        now = int(time.time() * 1000)
+        for i in range(n):
+            sid = f"ses_Z{i:02d}extra"
+            ts = now - i * 1000
+            con.execute(
+                "INSERT INTO session_v2 (id, project_id, slug, directory,"
+                " title, version, agent, model, time_created, time_updated)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (
+                    sid,
+                    "proj_test",
+                    "slug-" + sid[-6:],
+                    self.root,
+                    f"extra {i}",
+                    "1",
+                    "general",
+                    MODEL,
+                    ts,
+                    ts,
+                ),
+            )
+            con.execute(
+                "INSERT INTO session_message (id, session_id, type, seq,"
+                " time_created, time_updated, data) VALUES (?,?,?,?,?,?,?)",
+                (f"msg_{sid}_1", sid, "idle", 1, ts, ts, "{}"),
+            )
+        con.commit()
+        con.close()
+
 
 class TestPureFunctions(FixtureTest):
     def test_parse_model_input_provider_model(self):
@@ -340,6 +374,19 @@ class TestPureFunctions(FixtureTest):
     def test_model_str_variant(self):
         self.assertEqual(mod.model_str(MODEL), "openrouter/z-ai/glm-5.3-flash#default")
 
+    def test_resolve_limit(self):
+        self.assertEqual(mod.resolve_limit(None, True), 0)
+        self.assertEqual(mod.resolve_limit(None, False), 40)
+        self.assertEqual(mod.resolve_limit(0, False), 0)
+        self.assertEqual(mod.resolve_limit(0, True), 0)
+        self.assertEqual(mod.resolve_limit(5, True), 5)
+        self.assertEqual(mod.resolve_limit(5, False), 5)
+
+    def test_interactive_signature(self):
+        sig = inspect.signature(mod.interactive)
+        self.assertEqual(list(sig.parameters), ["args", "window"])
+        self.assertEqual(sig.parameters["window"].default, 15)
+
 
 class TestFetch(FixtureTest):
     def rows_by_sid(self, *args):
@@ -379,6 +426,9 @@ class TestFetch(FixtureTest):
         _, rows, more = self.rows_by_sid(None, True, 1000)
         self.assertEqual(more, 0)
         _, rows, more = self.rows_by_sid(None, True, 0)
+        self.assertEqual(len(rows), 16)
+        self.assertEqual(more, 0)
+        _, rows, more = self.rows_by_sid(None, True, None)
         self.assertEqual(len(rows), 16)
         self.assertEqual(more, 0)
 
@@ -500,6 +550,7 @@ class TestArgValidation(FixtureTest):
         self.assertEqual(p.returncode, 0, p.stderr)
 
     def test_zero_limit_means_all(self):
+        self.add_sessions(30)  # 16 base (with --empty) + 30 = 46 > 40 default cap
         p = subprocess.run(
             [sys.executable, SCRIPT, "--all", "--empty", "-l", "0", "--color", "never"],
             capture_output=True,
@@ -508,7 +559,7 @@ class TestArgValidation(FixtureTest):
             timeout=30,
         )
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertIn("16 shown", p.stdout)
+        self.assertIn("46 shown", p.stdout)
         self.assertNotIn("more (raise", p.stdout)
 
     def test_negative_minutes_rejected(self):
@@ -1115,6 +1166,67 @@ class TestInteractive(FixtureTest):
         self.assertIn(b"all sessions", plain_out)
         last_frame = plain_out[plain_out.rfind(b"LAST") :]
         self.assertIn(b"s_F5old", last_frame)
+
+    def test_interactive_default_shows_all_sessions_beyond_limit(self):
+        self.add_sessions(30)  # 15 base + 30 = 45 visible rows
+        out, alive, rc = run_pty([sys.executable, SCRIPT], keys=[0.8], root=self.root)
+        plain_out = plain(out)
+        self.assertTrue(alive)
+        self.assertIn(b"45 shown", plain_out)
+        self.assertNotIn(b"more (raise", plain_out)
+
+    def test_interactive_explicit_limit_still_applies(self):
+        self.add_sessions(30)
+        out, alive, rc = run_pty(self.iargs("-l", "5"), keys=[0.8], root=self.root)
+        plain_out = plain(out)
+        self.assertIn(b"5 shown", plain_out)
+        self.assertIn(b"more (raise -l)", plain_out)
+
+    def test_plain_default_keeps_row_limit(self):
+        self.add_sessions(30)
+        out, alive, rc = run_pty(
+            [sys.executable, SCRIPT, "--plain"], keys=[0.8], root=self.root
+        )
+        plain_out = plain(out)
+        self.assertEqual(rc, 0)
+        self.assertIn(b"40 shown", plain_out)
+        self.assertIn(b"more (raise -l)", plain_out)
+        self.assertNotIn(b"q quit", plain_out)
+
+    def test_watch_default_keeps_row_limit(self):
+        self.add_sessions(30)
+        out, alive, rc = run_pty(
+            [sys.executable, SCRIPT, "--watch", "0.5"], keys=[0.8], root=self.root
+        )
+        plain_out = plain(out)
+        self.assertTrue(alive)
+        self.assertIn(b"40 shown", plain_out)
+        self.assertIn(b"more (raise -l)", plain_out)
+
+    def test_piped_default_keeps_row_limit(self):
+        self.add_sessions(30)
+        p = subprocess.run(
+            [sys.executable, SCRIPT, "--color", "never"],
+            capture_output=True,
+            text=True,
+            env=make_env(self.root),
+            timeout=30,
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("40 shown", p.stdout)
+        self.assertIn("more (raise -l)", p.stdout)
+
+    def test_help_mentions_interactive_limit_default(self):
+        p = subprocess.run(
+            [sys.executable, SCRIPT, "-h"],
+            capture_output=True,
+            text=True,
+            env=make_env(self.root),
+            timeout=30,
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        help_text = " ".join(p.stdout.split())
+        self.assertIn("default: no limit in interactive mode, 40 otherwise", help_text)
 
     def test_interactive_primary_toggle(self):
         con = sqlite3.connect(self.db)

@@ -17,12 +17,14 @@ Requires `python3` (stdlib only) and the `opencode` CLI (for actions).
 ## Use
 
 ```sh
-oc-sessions              # interactive: all sessions, primary only
+oc-sessions              # interactive: all sessions (no row limit), primary only
 oc-sessions -n 120       # interactive: sessions active in the last 2 hours
 oc-sessions --subagents  # interactive: include subagent sessions (dimmed)
 oc-sessions --plain      # one-shot plain table
 oc-sessions --watch      # plain auto-refresh (non-interactive)
 ```
+
+Interactive mode has no row limit by default. Non-interactive views (`--plain`, `--watch`, or piped/redirected output) cap the table at 40 rows; pass `-l 0` to remove the row limit.
 
 ## Options
 
@@ -32,7 +34,7 @@ oc-sessions --watch      # plain auto-refresh (non-interactive)
 | `-i, --interactive` | force interactive (requires a terminal) |
 | `-n, --minutes N` | only sessions active in the last N minutes (default: all) |
 | `-a, --all` | show all sessions: live/stalled ones first, then by date (default; kept for compatibility) |
-| `-l, --limit N` | max rows to display (default 40; 0 = no limit) |
+| `-l, --limit N` | max rows to display (`0` = no limit; default: no limit in interactive mode, 40 otherwise) |
 | `--empty` | also show sessions with no model pinned (fixtures/noise) |
 | `-p, --primary` | only show primary sessions (default; kept for compatibility) |
 | `-s, --subagents` | also show subagent sessions (dimmed) |
