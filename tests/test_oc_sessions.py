@@ -2,7 +2,7 @@
 """Tests for the oc-sessions script.
 
 Run from the repo root:
-    python3 oc-sessions/tests/test_oc_sessions.py
+    python3 tests/test_oc_sessions.py
 
 The suite builds a synthetic OpenCode database (the schema subset the tool
 reads), a stub `opencode` CLI that only logs its argv, and drives the script
