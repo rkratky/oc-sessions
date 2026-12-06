@@ -39,7 +39,21 @@ Interactive mode has no row limit by default. Non-interactive views (`--plain`, 
 | `-p, --primary`               | only show primary sessions (default; kept for compatibility)                               |
 | `-s, --subagents`             | also show subagent sessions (dimmed)                                                       |
 | `--color auto\|always\|never` | colorize output (default: auto = when on a terminal)                                       |
+| `--theme auto\|dark\|light`   | terminal theme (default: auto = query the background color)                                |
 | `--watch [SEC]`               | plain auto-refresh every SEC seconds (default 2, min 0.5)                                  |
+
+## Theming
+
+`oc-sessions` queries the terminal background with OSC 11 and picks a dark or
+light palette. If the terminal does not answer, it uses `COLORFGBG`; if that
+is absent too, it uses monochrome bold/italic text with reverse video for the
+cursor row and status bar. Terminals with fewer than 256 colors always get the
+monochrome fallback.
+
+Set `--theme dark` or `--theme light` to skip detection, or export
+`OC_THEME=dark|light` for both `oc-sessions` and `oc-agents`. `NO_COLOR` and
+`--color never` disable color; `FORCE_COLOR=0` also disables it, while a
+non-zero `FORCE_COLOR` forces color on.
 
 ## Interactive keys
 

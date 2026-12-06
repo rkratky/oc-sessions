@@ -16,24 +16,70 @@ import argparse
 import json
 import math
 import os
+import re
+import select
 import shutil
 import sqlite3
 import subprocess
 import sys
+import termios
 import time
+import tty
 from datetime import datetime
 
 DB = os.path.expanduser("~/.local/share/opencode/opencode.db")
 
-BOLD = "\x1b[1m"
+# Shared semantic palette with oc-agents (TypeScript). Keep the roles and
+# values in sync: https://github.com/rkratky/oc-agents/blob/main/src/theme.ts
+THEMES = {
+    "dark": {
+        "muted": ("#8b949e", 246),
+        "chrome": ("#8b949e", 246),
+        "accent": ("#58a6ff", 75),
+        "success": ("#3fb950", 71),
+        "warning": ("#d29922", 172),
+        "danger": ("#ff7b72", 209),
+    },
+    "light": {
+        "muted": ("#57606a", 241),
+        "chrome": ("#57606a", 241),
+        "accent": ("#0969da", 26),
+        "success": ("#1a7f37", 29),
+        "warning": ("#966300", 94),
+        "danger": ("#cf222e", 160),
+    },
+}
+
+# (bold, italic) used when no palette color is available.
+ROLE_ATTRS = {
+    "body": (False, False),
+    "muted": (False, True),
+    "chrome": (False, False),
+    "accent": (True, False),
+    "success": (False, False),
+    "warning": (False, True),
+    "danger": (True, True),
+}
+
+# Table style tokens to (role, bold, italic); None means "use role defaults".
+STYLE_ROLES = {
+    "hdr": ("accent", True, None),
+    "chrome": ("chrome", None, None),
+    "busy": ("accent", True, None),
+    "busy_sub": ("accent", False, None),
+    "stale": ("warning", None, None),
+    "stale_sub": ("warning", None, None),
+    "abandoned": ("danger", None, None),
+    "abandoned_sub": ("danger", None, None),
+    "idle_sub": ("muted", None, None),
+    "new_sub": ("muted", None, None),
+    None: ("body", None, None),
+}
+
 RESET = "\x1b[0m"
-WHITE = "\x1b[37m"  # chrome: rules, footer
-WHITE_BOLD = "\x1b[1;37m"  # header labels
-CYAN = "\x1b[36m"  # BUSY subagent (quieter than a bold primary BUSY)
-CYAN_BOLD = "\x1b[1;36m"  # BUSY
-YELLOW = "\x1b[33m"  # busy? (deliberately not bold: subdued)
-DIM_YELLOW = "\x1b[2;33m"  # abandoned (certainly dead: dimmer still)
-DIM = "\x1b[2m"  # abandoned without colors
+OSC11_RE = re.compile(
+    rb"\x1b\]11;rgb:([0-9a-fA-F]{1,4})/([0-9a-fA-F]{1,4})/([0-9a-fA-F]{1,4})(?:\x07|\x1b\\)"
+)
 
 # Line-drawing glyphs for the TUI; plain output never uses these.
 BOX = {"h": "─", "v": "│", "tl": "┌", "tr": "┐", "bl": "└", "br": "┘"}
@@ -367,7 +413,7 @@ def style_of(state, sub):
     if state == "abandoned":
         return "abandoned_sub" if sub else "abandoned"
     if state == "new":
-        return "new_sub" if sub else "chrome"
+        return "new_sub" if sub else None
     return "idle_sub" if sub else None
 
 
@@ -463,8 +509,16 @@ def help_geometry(h, c):
     return ((h - height) // 2, (c - width) // 2, width, height)
 
 
-def draw_help(stdscr, chars=None):
+def draw_help(stdscr, chars=None, style=None):
     import curses
+
+    if style is None:
+        italic_supported = bool(getattr(curses, "A_ITALIC", 0))
+
+        def style(role, bold=None, italic_=None):
+            return mono_attr(
+                role, bold=bold, italic=italic_, italic_supported=italic_supported
+            )
 
     h, c = stdscr.getmaxyx()
     keyw = max(len(k) for k, _ in HELP) + 2
@@ -490,19 +544,19 @@ def draw_help(stdscr, chars=None):
     ch = chars or line_chars()
     top_rule = ch["tl"] + ch["h"] * (width - 2) + ch["tr"]
     bottom_rule = ch["bl"] + ch["h"] * (width - 2) + ch["br"]
-    put(top, left, top_rule, curses.A_BOLD)
-    put(top + height - 1, left, bottom_rule, curses.A_BOLD)
+    put(top, left, top_rule, style("chrome"))
+    put(top + height - 1, left, bottom_rule, style("chrome"))
     for row in range(1, height - 1):
         # Blank the interior first: the table is painted underneath, and a
         # box that only draws its glyphs lets it bleed through the gaps.
         put(top + row, left + 1, " " * (width - 2), curses.A_NORMAL)
-        put(top + row, left, ch["v"], curses.A_BOLD)
-        put(top + row, left + width - 1, ch["v"], curses.A_BOLD)
-    put(top, left + 2, " keys ", curses.A_BOLD)
-    put(top + height - 1, left + 2, " Esc closes ", curses.A_DIM)
+        put(top + row, left, ch["v"], style("chrome"))
+        put(top + row, left + width - 1, ch["v"], style("chrome"))
+    put(top, left + 2, " keys ", style("accent", bold=True))
+    put(top + height - 1, left + 2, " Esc closes ", style("muted"))
     for i, (key, desc) in enumerate(HELP):
-        put(top + 2 + i, left + 2, key, curses.A_BOLD)
-        put(top + 2 + i, left + 2 + keyw, desc, curses.A_DIM)
+        put(top + 2 + i, left + 2, key, style("accent", bold=True))
+        put(top + 2 + i, left + 2 + keyw, desc, style("muted"))
 
 
 def screen_rows(lines, styles, n_rows, sel, scroll, h):
@@ -530,30 +584,189 @@ def color_enabled(mode, is_tty):
         return True
     if mode == "never":
         return False
-    return is_tty and not os.environ.get("NO_COLOR")
+    if os.environ.get("NO_COLOR"):
+        return False
+    force = os.environ.get("FORCE_COLOR")
+    if force is not None and force != "":
+        return force != "0"
+    return is_tty
 
 
-def render(rows, more, color, hint=None, widths=None):
+def color_depth():
+    if os.environ.get("COLORTERM") in ("truecolor", "24bit"):
+        return 24
+    if "256color" in os.environ.get("TERM", ""):
+        return 8
+    return 1
+
+
+def hex_to_rgb(value):
+    value = value.lstrip("#")
+    return tuple(int(value[i : i + 2], 16) for i in (0, 2, 4))
+
+
+def luminance(rgb):
+    channels = []
+    for value in rgb:
+        scaled = value / 255
+        channels.append(
+            scaled / 12.92 if scaled <= 0.04045 else ((scaled + 0.055) / 1.055) ** 2.4
+        )
+    return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2]
+
+
+def contrast_ratio(a, b):
+    high, low = sorted((luminance(a), luminance(b)), reverse=True)
+    return (high + 0.05) / (low + 0.05)
+
+
+def palette_meets_contrast(theme, rgb):
+    return all(
+        contrast_ratio(hex_to_rgb(value), rgb) >= 4.5
+        for value, _ in THEMES[theme].values()
+    )
+
+
+def parse_osc11_reply(data):
+    match = OSC11_RE.search(data)
+    if not match:
+        return None
+    return tuple(
+        round(int(part, 16) / (16 ** len(part) - 1) * 255)
+        for part in (match.group(1), match.group(2), match.group(3))
+    )
+
+
+def query_osc11(timeout=0.15):
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return None
+    fd = sys.stdin.fileno()
+    try:
+        old = termios.tcgetattr(fd)
+    except termios.error:
+        return None
+    try:
+        tty.setraw(fd)
+        os.write(sys.stdout.fileno(), b"\x1b]11;?\x1b\\")
+        deadline = time.monotonic() + timeout
+        buffer = b""
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            ready, _, _ = select.select([fd], [], [], remaining)
+            if not ready:
+                return None
+            chunk = os.read(fd, 64)
+            if not chunk:
+                return None
+            buffer += chunk
+            if len(buffer) > 4096:
+                return None
+            rgb = parse_osc11_reply(buffer)
+            if rgb:
+                return rgb
+    except (OSError, termios.error):
+        return None
+    finally:
+        try:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        except termios.error:
+            pass
+
+
+def parse_colorfgbg(value):
+    if not value:
+        return None
+    try:
+        background = int(value.split(";")[-1].strip())
+    except ValueError:
+        return None
+    return "light" if background == 7 or background >= 9 else "dark"
+
+
+def detect_theme(mode, color_on, query=None):
+    if not color_on:
+        return {"theme": "mono", "background": None}
+    if mode in ("dark", "light"):
+        return {"theme": mode, "background": None}
+    env_theme = os.environ.get("OC_THEME")
+    if env_theme in ("dark", "light"):
+        return {"theme": env_theme, "background": None}
+    rgb = (query or query_osc11)()
+    if rgb:
+        theme = "light" if luminance(rgb) > 0.5 else "dark"
+        if palette_meets_contrast(theme, rgb):
+            return {"theme": theme, "background": rgb}
+        return {"theme": "mono", "background": rgb}
+    fgbg = parse_colorfgbg(os.environ.get("COLORFGBG"))
+    if fgbg:
+        return {"theme": fgbg, "background": None}
+    return {"theme": "mono", "background": None}
+
+
+def mono_attr(role, bold=None, italic=None, italic_supported=True):
+    import curses
+
+    mono_bold, mono_italic = ROLE_ATTRS.get(role, (False, False))
+    if bold is not None:
+        mono_bold = bold
+    if italic is not None:
+        mono_italic = italic
+    attr = 0
+    if mono_bold:
+        attr |= curses.A_BOLD
+    if mono_italic:
+        if italic_supported:
+            attr |= curses.A_ITALIC
+        elif role == "danger":
+            attr |= curses.A_UNDERLINE
+        elif role == "warning":
+            attr |= curses.A_BOLD
+        else:
+            attr |= curses.A_UNDERLINE
+    return attr
+
+
+def style_sgr(role, theme, depth, color_on, bold=None, italic=None):
+    colored = color_on and theme in THEMES and depth >= 8
+    if colored:
+        codes = []
+        if bold:
+            codes.append("1")
+        if italic:
+            codes.append("3")
+        entry = THEMES[theme].get(role)
+        if entry is None:
+            return f"\x1b[{';'.join(codes)}m" if codes else ""
+        value, index = entry
+        if depth >= 24:
+            r, g, b = hex_to_rgb(value)
+            codes.append(f"38;2;{r};{g};{b}")
+        else:
+            codes.append(f"38;5;{index}")
+        return f"\x1b[{';'.join(codes)}m"
+    mono_bold, mono_italic = ROLE_ATTRS.get(role, (False, False))
+    if bold is not None:
+        mono_bold = bold
+    if italic is not None:
+        mono_italic = italic
+    codes = []
+    if mono_bold:
+        codes.append("1")
+    if mono_italic:
+        codes.append("3")
+    return f"\x1b[{';'.join(codes)}m" if codes else ""
+
+
+def render(rows, more, color, hint=None, widths=None, theme="mono", depth=1):
     cols = shutil.get_terminal_size((140, 20)).columns
     lines, styles, _ = table(rows, more, cols, hint, widths=widths)
     out = []
     for line, st in zip(lines, styles):
-        if st == "hdr":
-            out.append((WHITE_BOLD if color else BOLD) + line + RESET)
-        elif st == "busy":
-            out.append((CYAN_BOLD if color else BOLD) + line + RESET)
-        elif st == "busy_sub":
-            out.append((CYAN if color else "") + line + RESET)
-        elif st == "stale":
-            out.append((YELLOW if color else BOLD) + line + RESET)
-        elif st in ("stale_sub", "abandoned", "abandoned_sub"):
-            out.append((DIM_YELLOW if color else DIM) + line + RESET)
-        elif st in ("idle_sub", "new_sub"):
-            out.append(DIM + line + RESET)
-        elif st == "chrome":
-            out.append((WHITE + line + RESET) if color else line)
-        else:
-            out.append(line)
+        role, bold, italic = STYLE_ROLES.get(st, STYLE_ROLES[None])
+        prefix = style_sgr(role, theme, depth, color, bold=bold, italic=italic)
+        out.append(f"{prefix}{line}{RESET}" if prefix else line)
     return "\n".join(out)
 
 
@@ -657,7 +870,7 @@ def launch(row):
     return True
 
 
-def interactive(args, window=15):
+def interactive(args, theme="mono", color_on=False, window=15):
     if not sys.stdin.isatty():
         sys.exit("oc-sessions: interactive mode needs a terminal (tty)")
     import curses
@@ -667,7 +880,7 @@ def interactive(args, window=15):
     # Compute once: the TUI's glyph set cannot change while it runs.
     glyphs = tui_chars()
     os.environ.setdefault("ESCDELAY", "80")  # snappy Esc
-    use_color = color_enabled(args.color, sys.stdout.isatty())
+    use_color = color_on
     limit = resolve_limit(args.limit, True)
 
     def prompt_model(stdscr, current):
@@ -690,17 +903,33 @@ def interactive(args, window=15):
         curses.curs_set(0)
         stdscr.keypad(True)
         pairs_ok = False
-        if use_color:
+        pair = {}
+        if use_color and theme in THEMES:
             try:
                 curses.start_color()
                 curses.use_default_colors()
-                curses.init_pair(1, curses.COLOR_CYAN, -1)  # BUSY
-                curses.init_pair(2, curses.COLOR_YELLOW, -1)  # busy?
-                curses.init_pair(3, curses.COLOR_WHITE, curses.COLOR_BLUE)  # cursor row
-                curses.init_pair(4, curses.COLOR_WHITE, -1)  # chrome/status
+                if curses.COLORS < 256:
+                    raise curses.error
+                for index, role in enumerate(("accent", "muted", "warning", "danger"), 1):
+                    _, ansi = THEMES[theme][role]
+                    curses.init_pair(index, ansi, -1)
+                    pair[role] = curses.color_pair(index)
+                pair["chrome"] = pair["muted"]
                 pairs_ok = True
             except curses.error:
-                pass
+                pairs_ok = False
+
+        italic_supported = bool(getattr(curses, "A_ITALIC", 0))
+
+        def style_for(role, bold=None, italic_=None):
+            if pairs_ok and role in pair:
+                attr = pair[role]
+                if bold:
+                    attr |= curses.A_BOLD
+                return attr
+            return mono_attr(
+                role, bold=bold, italic=italic_, italic_supported=italic_supported
+            )
         state = {
             "rows": [],
             "more": 0,
@@ -798,24 +1027,9 @@ def interactive(args, window=15):
 
             def attr_of(st, selected=False):
                 if selected:
-                    # cursor row: bold white on a blue band (plain reverse
-                    # of the default colors reads as dim gray text)
-                    return curses.A_BOLD | (
-                        curses.color_pair(3) if pairs_ok else curses.A_REVERSE
-                    )
-                if st == "hdr":
-                    return curses.A_BOLD
-                if st == "busy":
-                    return curses.A_BOLD | (curses.color_pair(1) if pairs_ok else 0)
-                if st == "busy_sub":
-                    return curses.color_pair(1) if pairs_ok else curses.A_NORMAL
-                if st == "stale":
-                    return curses.color_pair(2) if pairs_ok else 0  # subdued
-                if st in ("stale_sub", "abandoned", "abandoned_sub"):
-                    return curses.A_DIM | (curses.color_pair(2) if pairs_ok else 0)
-                if st in ("idle_sub", "new_sub"):
-                    return curses.A_DIM
-                return curses.A_NORMAL
+                    return curses.A_REVERSE
+                role, bold, italic_ = STYLE_ROLES.get(st, STYLE_ROLES[None])
+                return style_for(role, bold=bold, italic_=italic_)
 
             def put(y, line, attr):
                 try:
@@ -843,7 +1057,7 @@ def interactive(args, window=15):
             status = state["status"]
             if not state.get("modal") and state["auto"]:
                 status += "  [auto 2s]"
-            status_attr = curses.color_pair(4) if pairs_ok else curses.A_REVERSE
+            status_attr = curses.A_REVERSE
             stdscr.addnstr(h - 2, 0, status.ljust(c)[: c - 1], c - 1, status_attr)
             x = 0
             for keys, desc in HINT_SEGS:
@@ -852,14 +1066,16 @@ def interactive(args, window=15):
                     break  # a key+description pair that does not fit is skipped whole
                 try:
                     for key in keys:
-                        stdscr.addnstr(h - 1, x, key, len(key), curses.A_BOLD)
+                        stdscr.addnstr(
+                            h - 1, x, key, len(key), style_for("accent", bold=True)
+                        )
                         x += len(key)
-                    stdscr.addnstr(h - 1, x, desc, len(desc), curses.A_DIM)
+                    stdscr.addnstr(h - 1, x, desc, len(desc), style_for("muted"))
                     x += len(desc)
                 except curses.error:
                     break  # ambiguous-width glyphs can overflow; drop the rest
             if state["help"]:
-                draw_help(stdscr, glyphs)
+                draw_help(stdscr, glyphs, style=style_for)
             stdscr.refresh()
 
         refetch()
@@ -1085,6 +1301,12 @@ def main():
         help="colorize output (default: auto = when on a terminal)",
     )
     ap.add_argument(
+        "--theme",
+        choices=("auto", "dark", "light"),
+        default="auto",
+        help="terminal theme (default: auto = query the background color)",
+    )
+    ap.add_argument(
         "--watch",
         nargs="?",
         const=2.0,
@@ -1109,6 +1331,9 @@ def main():
     window = args.minutes if args.minutes is not None else 15
     primary_only = args.primary and not args.subagents
     color = color_enabled(args.color, sys.stdout.isatty())
+    detection = detect_theme(args.theme, color)
+    theme = detection["theme"]
+    depth = color_depth()
 
     interactive_mode = (
         args.watch is None
@@ -1145,10 +1370,12 @@ def main():
                     more,
                     color,
                     empty_hint(minutes, primary_only, hidden_subs=hidden_subs),
+                    theme=theme,
+                    depth=depth,
                 )
             )
             return
-        interactive(args, window)
+        interactive(args, theme=theme, color_on=color, window=window)
         return
 
     if args.watch is not None:
@@ -1183,6 +1410,8 @@ def main():
                             minutes, primary_only, hidden_subs=hidden_subs
                         ),
                         widths,
+                        theme=theme,
+                        depth=depth,
                     )
                 except (sqlite3.Error, OSError) as e:
                     body = f"oc-sessions: db read failed, retrying: {e}"
@@ -1207,6 +1436,8 @@ def main():
             more,
             color,
             empty_hint(minutes, primary_only, hidden_subs=hidden_subs),
+            theme=theme,
+            depth=depth,
         )
     )
 

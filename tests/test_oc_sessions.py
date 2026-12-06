@@ -12,6 +12,7 @@ OpenCode database or issues real API calls.
 
 import ast
 import contextlib
+import curses
 import fcntl
 import importlib.machinery
 import importlib.util
@@ -30,6 +31,7 @@ import sys
 import termios
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.abspath(os.path.join(HERE, "..", "oc-sessions"))
@@ -166,6 +168,9 @@ def make_env(root, extra=None):
     env["PATH"] = os.path.join(root, "bin") + os.pathsep + env.get("PATH", "")
     env["OC_STUB_LOG"] = os.path.join(root, "stub.log")
     env["TERM"] = "xterm-256color"
+    env["OC_THEME"] = "dark"
+    for key in ("COLORTERM", "COLORFGBG", "NO_COLOR", "FORCE_COLOR"):
+        env.pop(key, None)
     env.pop("LINES", None)
     env.pop("COLUMNS", None)
     env.update(extra or {})
@@ -384,7 +389,7 @@ class TestPureFunctions(FixtureTest):
 
     def test_interactive_signature(self):
         sig = inspect.signature(mod.interactive)
-        self.assertEqual(list(sig.parameters), ["args", "window"])
+        self.assertEqual(list(sig.parameters), ["args", "theme", "color_on", "window"])
         self.assertEqual(sig.parameters["window"].default, 15)
 
 
@@ -863,6 +868,177 @@ class TestEmptyState(FixtureTest):
         self.assertIn("--all", p.stdout)
 
 
+class TestTheme(unittest.TestCase):
+    def test_parse_osc11_reply_four_digits(self):
+        self.assertEqual(
+            mod.parse_osc11_reply(b"\x1b]11;rgb:f4f4/f4f4/f3f3\x1b\\"),
+            (244, 244, 243),
+        )
+
+    def test_parse_osc11_reply_two_digits_bel(self):
+        self.assertEqual(
+            mod.parse_osc11_reply(b"\x1b]11;rgb:fa/fa/fa\x07"), (250, 250, 250)
+        )
+
+    def test_parse_osc11_reply_ignores_partial_data(self):
+        self.assertIsNone(mod.parse_osc11_reply(b"\x1b]11;rgb:12/34"))
+        self.assertIsNone(mod.parse_osc11_reply(b"\x1b]11;rgb:12/34/56"))
+
+    def test_query_osc11_handles_chunked_reply_and_restores(self):
+        stdin = mock.Mock()
+        stdin.isatty.return_value = True
+        stdin.fileno.return_value = 0
+        stdout = mock.Mock()
+        stdout.isatty.return_value = True
+        stdout.fileno.return_value = 1
+        with (
+            mock.patch.object(sys, "stdin", stdin),
+            mock.patch.object(sys, "stdout", stdout),
+            mock.patch.object(mod.termios, "tcgetattr", return_value="old"),
+            mock.patch.object(mod.tty, "setraw"),
+            mock.patch.object(mod.os, "write"),
+            mock.patch.object(
+                mod.select, "select", side_effect=[([0], [], []), ([0], [], [])]
+            ),
+            mock.patch.object(
+                mod.os,
+                "read",
+                side_effect=[
+                    b"\x1b]11;rgb:f4f4/f4f4/f3",
+                    b"f3\x1b\\",
+                ],
+            ),
+            mock.patch.object(mod.termios, "tcsetattr") as restore,
+        ):
+            self.assertEqual(mod.query_osc11(), (244, 244, 243))
+            restore.assert_called_once()
+
+    def test_query_osc11_restores_on_write_error(self):
+        stdin = mock.Mock()
+        stdin.isatty.return_value = True
+        stdin.fileno.return_value = 0
+        stdout = mock.Mock()
+        stdout.isatty.return_value = True
+        stdout.fileno.return_value = 1
+        with (
+            mock.patch.object(sys, "stdin", stdin),
+            mock.patch.object(sys, "stdout", stdout),
+            mock.patch.object(mod.termios, "tcgetattr", return_value="old"),
+            mock.patch.object(mod.tty, "setraw"),
+            mock.patch.object(mod.os, "write", side_effect=OSError("nope")),
+            mock.patch.object(mod.termios, "tcsetattr") as restore,
+        ):
+            self.assertIsNone(mod.query_osc11())
+            restore.assert_called_once()
+
+    def test_parse_colorfgbg(self):
+        self.assertEqual(mod.parse_colorfgbg("15;0"), "dark")
+        self.assertEqual(mod.parse_colorfgbg("0;15"), "light")
+        self.assertEqual(mod.parse_colorfgbg("0;default;15"), "light")
+        self.assertIsNone(mod.parse_colorfgbg("bogus"))
+        self.assertIsNone(mod.parse_colorfgbg(None))
+
+    def test_luminance_classification(self):
+        self.assertGreater(mod.luminance((255, 255, 255)), 0.5)
+        self.assertLess(mod.luminance((0, 0, 0)), 0.5)
+
+    def test_palette_contrast(self):
+        self.assertTrue(mod.palette_meets_contrast("light", (244, 244, 243)))
+        self.assertFalse(mod.palette_meets_contrast("light", (192, 192, 192)))
+        self.assertTrue(mod.palette_meets_contrast("dark", (30, 30, 30)))
+
+    def test_detect_theme_explicit(self):
+        self.assertEqual(mod.detect_theme("dark", True)["theme"], "dark")
+        self.assertEqual(mod.detect_theme("light", True)["theme"], "light")
+        self.assertEqual(mod.detect_theme("auto", False)["theme"], "mono")
+
+    def test_detect_theme_uses_oc_theme(self):
+        with mock.patch.dict(os.environ, {"OC_THEME": "light"}, clear=False):
+            self.assertEqual(mod.detect_theme("auto", True)["theme"], "light")
+
+    def test_detect_theme_uses_colorfgbg(self):
+        with mock.patch.dict(
+            os.environ, {"OC_THEME": "", "COLORFGBG": "0;15"}, clear=False
+        ):
+            self.assertEqual(
+                mod.detect_theme("auto", True, query=lambda: None)["theme"],
+                "light",
+            )
+
+    def test_detect_theme_uses_the_osc_reply(self):
+        with mock.patch.dict(os.environ, {"OC_THEME": ""}, clear=False):
+            result = mod.detect_theme("auto", True, query=lambda: (0, 0, 0))
+        self.assertEqual(result["theme"], "dark")
+        self.assertEqual(result["background"], (0, 0, 0))
+
+    def test_detect_theme_falls_back_on_mid_gray(self):
+        with mock.patch.dict(os.environ, {"OC_THEME": ""}, clear=False):
+            result = mod.detect_theme("auto", True, query=lambda: (192, 192, 192))
+        self.assertEqual(result["theme"], "mono")
+        self.assertEqual(result["background"], (192, 192, 192))
+
+    def test_detect_theme_falls_back_to_mono(self):
+        with mock.patch.dict(
+            os.environ, {"OC_THEME": "", "COLORFGBG": ""}, clear=False
+        ):
+            self.assertEqual(
+                mod.detect_theme("auto", True, query=lambda: None)["theme"],
+                "mono",
+            )
+
+    def test_style_sgr_truecolor(self):
+        self.assertEqual(
+            mod.style_sgr("accent", "dark", 24, True, bold=True),
+            "\x1b[1;38;2;88;166;255m",
+        )
+
+    def test_style_sgr_256(self):
+        self.assertEqual(
+            mod.style_sgr("accent", "dark", 8, True, bold=True),
+            "\x1b[1;38;5;75m",
+        )
+        self.assertEqual(
+            mod.style_sgr("accent", "light", 8, True, bold=False),
+            "\x1b[38;5;26m",
+        )
+
+    def test_style_sgr_mono(self):
+        self.assertEqual(mod.style_sgr("danger", "mono", 8, True), "\x1b[1;3m")
+        self.assertEqual(mod.style_sgr("warning", "mono", 8, True), "\x1b[3m")
+        self.assertEqual(mod.style_sgr("chrome", "mono", 8, True), "")
+
+    def test_style_sgr_color_off(self):
+        self.assertEqual(
+            mod.style_sgr("accent", "dark", 8, False, bold=True), "\x1b[1m"
+        )
+
+    def test_mono_attr_italic_fallback(self):
+        self.assertEqual(
+            mod.mono_attr("warning", italic_supported=False), curses.A_BOLD
+        )
+        self.assertEqual(
+            mod.mono_attr("danger", italic_supported=False),
+            curses.A_BOLD | curses.A_UNDERLINE,
+        )
+        self.assertEqual(
+            mod.mono_attr("warning", italic_supported=True), curses.A_ITALIC
+        )
+
+    def test_color_enabled_force_color(self):
+        with mock.patch.dict(
+            os.environ, {"NO_COLOR": "", "FORCE_COLOR": "1"}, clear=False
+        ):
+            self.assertTrue(mod.color_enabled("auto", False))
+        with mock.patch.dict(
+            os.environ, {"NO_COLOR": "", "FORCE_COLOR": "0"}, clear=False
+        ):
+            self.assertFalse(mod.color_enabled("auto", True))
+        with mock.patch.dict(
+            os.environ, {"NO_COLOR": "1", "FORCE_COLOR": "1"}, clear=False
+        ):
+            self.assertFalse(mod.color_enabled("auto", True))
+
+
 class TestColor(FixtureTest):
     def run_cli(self, *argv, extra_env=None):
         return subprocess.run(
@@ -873,27 +1049,64 @@ class TestColor(FixtureTest):
         )
 
     def test_color_always_emits_colors(self):
-        p = self.run_cli("--all", "--color", "always")
+        p = self.run_cli("--all", "--color", "always", "--theme", "dark")
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertIn(b"\x1b[1;36m", p.stdout)  # bold cyan: BUSY
-        self.assertIn(b"\x1b[33m", p.stdout)  # subdued yellow: busy?
-        self.assertIn(b"\x1b[2;33m", p.stdout)  # dim yellow: abandoned
-        self.assertNotIn(b"\x1b[1;33m", p.stdout)  # not bold anymore
-        self.assertIn(b"\x1b[37m", p.stdout)  # white chrome (not bold)
+        self.assertIn(b"\x1b[1;38;5;75m", p.stdout)  # accent bold: header/BUSY
+        self.assertIn(b"\x1b[38;5;172m", p.stdout)  # warning: busy?
+        self.assertIn(b"\x1b[38;5;209m", p.stdout)  # danger: abandoned
+        self.assertIn(b"\x1b[38;5;246m", p.stdout)  # muted chrome
         self.assertNotIn(b"\x1b[2m", p.stdout)  # dim is gone everywhere
 
-    def test_color_never_keeps_mono_bold_only(self):
+    def test_light_theme_uses_the_light_palette(self):
+        p = self.run_cli("--all", "--color", "always", "--theme", "light")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn(b"38;5;26", p.stdout)  # light accent
+        self.assertIn(b"38;5;94", p.stdout)  # light warning
+        self.assertNotIn(b"38;5;75", p.stdout)
+
+    def test_color_never_keeps_mono_attributes(self):
         p = self.run_cli("--all", "--color", "never")
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertNotIn(b"\x1b[36m", p.stdout)
-        self.assertNotIn(b"\x1b[33m", p.stdout)
-        self.assertIn(b"\x1b[1m", p.stdout)  # BUSY/busy? stay bold
-        self.assertIn(b"\x1b[2m", p.stdout)  # abandoned is dim without colors
+        self.assertNotIn(b"\x1b[38;5;", p.stdout)
+        self.assertIn(b"\x1b[1m", p.stdout)  # accent: header/BUSY
+        self.assertIn(b"\x1b[3m", p.stdout)  # warning/muted
+        self.assertIn(b"\x1b[1;3m", p.stdout)  # danger: abandoned
 
     def test_color_auto_piped_is_plain(self):
         p = self.run_cli("--all")  # stdout is a pipe -> auto -> no colors
-        self.assertNotIn(b"\x1b[36m", p.stdout)
-        self.assertNotIn(b"\x1b[33m", p.stdout)
+        self.assertNotIn(b"\x1b[38;5;", p.stdout)
+
+    def test_force_color_turns_colors_on_for_a_pipe(self):
+        p = self.run_cli(
+            "--all",
+            extra_env={"FORCE_COLOR": "1"},
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn(b"38;5;75", p.stdout)
+
+    def test_explicit_color_always_beats_force_color_zero(self):
+        p = self.run_cli(
+            "--all",
+            "--color",
+            "always",
+            extra_env={"FORCE_COLOR": "0"},
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn(b"38;5;75", p.stdout)  # explicit --color wins
+
+    def test_auto_uses_colorfgbg_without_a_query(self):
+        p = self.run_cli(
+            "--all",
+            "--color",
+            "always",
+            extra_env={"OC_THEME": "", "COLORFGBG": "0;15"},
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn(b"38;5;26", p.stdout)  # light accent
+
+    def test_theme_flag_is_validated(self):
+        p = self.run_cli("--theme", "bogus")
+        self.assertNotEqual(p.returncode, 0)
 
     def test_plain_output_has_no_box_drawing(self):
         # plain output stays ASCII for the borders (the table's "…" ellipsis
@@ -904,11 +1117,11 @@ class TestColor(FixtureTest):
         for ch in "─│┌┐└┘":
             self.assertNotIn(ch, text)
 
-    def test_header_is_bold_white(self):
-        p = self.run_cli("--plain", "--color", "always")
-        self.assertIn(b"\x1b[1;37m", p.stdout)
+    def test_header_is_accent_bold(self):
+        p = self.run_cli("--plain", "--color", "always", "--theme", "dark")
+        self.assertIn(b"\x1b[1;38;5;75m", p.stdout)
 
-    def test_subagent_rows_are_dimmed(self):
+    def test_subagent_rows_are_muted(self):
         con = sqlite3.connect(self.db)
         con.execute(
             "UPDATE session_v2 SET parent_id = ? WHERE id = ?",
@@ -916,10 +1129,13 @@ class TestColor(FixtureTest):
         )
         con.commit()
         con.close()
-        p = self.run_cli("--plain", "--subagents", "--color", "always")
-        self.assertIn(b"\x1b[2m", p.stdout)
+        p = self.run_cli(
+            "--plain", "--subagents", "--color", "always", "--theme", "dark"
+        )
+        self.assertIn(b"\x1b[38;5;246m", p.stdout)  # muted idle subagent row
+        self.assertNotIn(b"\x1b[2m", p.stdout)
 
-    def test_busy_subagent_is_cyan_not_bold(self):
+    def test_busy_subagent_is_accent_without_bold(self):
         con = sqlite3.connect(self.db)
         con.execute(
             "UPDATE session_v2 SET parent_id = ? WHERE id = ?",
@@ -927,9 +1143,12 @@ class TestColor(FixtureTest):
         )
         con.commit()
         con.close()
-        p = self.run_cli("--plain", "--subagents", "--color", "always")
-        self.assertIn(b"\x1b[36m", p.stdout)
-        self.assertNotIn(b"\x1b[1;36m", p.stdout)  # no primary BUSY row is left
+        p = self.run_cli(
+            "--plain", "--subagents", "--color", "always", "--theme", "dark"
+        )
+        line = next(line for line in p.stdout.splitlines() if b"ses_B1busy" in line)
+        self.assertTrue(line.startswith(b"\x1b[38;5;75m"))
+        self.assertFalse(line.startswith(b"\x1b[1;38;5;75m"))
 
 
 class TestWatchLoop(FixtureTest):
@@ -1310,28 +1529,42 @@ class TestInteractive(FixtureTest):
         self.assertIn(b"no sessions found", plain(out))
 
     def test_interactive_color_toggle_changes_output(self):
-        # strong form: the actual color SGRs appear with --color always
-        # and do not with --color never (never still emits \x1b[37m/40m
-        # from A_REVERSE -- do not assert 'no SGRs at all')
+        # the palette SGRs appear with --color always and not with
+        # --color never (never still emits bold/italic and A_REVERSE)
         out_on, _, _ = run_pty(
-            self.iargs("--color", "always"), keys=[b"j", 1.0], root=self.root
+            self.iargs("--color", "always", "--theme", "dark"),
+            keys=[b"j", 1.0],
+            root=self.root,
         )
         out_off, _, _ = run_pty(
-            self.iargs("--color", "never"), keys=[b"j", 1.0], root=self.root
+            self.iargs("--color", "never", "--theme", "dark"),
+            keys=[b"j", 1.0],
+            root=self.root,
         )
-        self.assertIn(b"\x1b[36m", out_on)
-        self.assertIn(b"\x1b[33m", out_on)
-        self.assertNotIn(b"\x1b[36m", out_off)
-        self.assertNotIn(b"\x1b[33m", out_off)
+        self.assertIn(b"38;5;75", out_on)
+        self.assertIn(b"38;5;172", out_on)
+        self.assertNotIn(b"38;5;", out_off)
 
     def test_no_color_env_disables_colors(self):
         out_plain, _, _ = run_pty(self.iargs(), keys=[b"j", 1.0], root=self.root)
         out_nc, _, _ = run_pty(
             self.iargs(), keys=[b"j", 1.0], root=self.root, extra_env={"NO_COLOR": "1"}
         )
-        self.assertIn(b"\x1b[36m", out_plain)  # auto on a tty colors BUSY
-        self.assertNotIn(b"\x1b[36m", out_nc)
-        self.assertNotIn(b"\x1b[33m", out_nc)
+        self.assertIn(b"38;5;75", out_plain)  # auto on a tty colors BUSY
+        self.assertNotIn(b"38;5;", out_nc)
+
+    def test_osc_reply_is_consumed(self):
+        # A terminal reply arriving during startup must not leave its ST
+        # bytes in curses input: ESC would otherwise quit immediately.
+        out, alive, rc = run_pty(
+            self.iargs("--color", "always"),
+            keys=[b"\x1b]11;rgb:f4f4/f4f4/f3f3\x1b\\", 1.0],
+            root=self.root,
+            extra_env={"OC_THEME": ""},
+            settle=0.05,
+        )
+        self.assertTrue(alive, "the TUI exited after the OSC reply")
+        self.assertNotIn(b"Traceback", out)
 
     def test_interactive_uses_unicode_rules(self):
         out, alive, rc = run_pty(self.iargs(), keys=[0.8], root=self.root)
@@ -1395,16 +1628,17 @@ class TestInteractive(FixtureTest):
         self.assertIn(b"q quit", plain_out)
         self.assertNotIn(b"del aband", plain_out)
 
-    def test_selection_is_white_on_blue(self):
-        # the row under the interactive cursor: bold white text on a blue
-        # band (reverse-of-default rendered dim/gray before). SGR asserts
-        # run on the RAW stream -- plain() strips the very sequences we
-        # are looking for.
+    def test_selection_is_reverse_video(self):
+        # the row under the interactive cursor uses reverse video, which is
+        # readable on any background. SGR asserts run on the RAW stream --
+        # plain() strips the very sequences we are looking for.
         out, alive, rc = run_pty(
-            self.iargs("--color", "always"), keys=[0.8], root=self.root
+            self.iargs("--color", "always", "--theme", "dark"),
+            keys=[0.8],
+            root=self.root,
         )
-        self.assertIn(b"\x1b[44m", out)  # blue band: selected row
-        self.assertIn(b"\x1b[37m", out)  # white chrome text
+        self.assertIn(b"\x1b[0;7m", out)  # reverse video: selected row/status
+        self.assertNotIn(b"\x1b[44m", out)  # no hard-coded blue band
 
     def test_bulk_discard_abandoned(self):
         # 'D' offers discarding abandoned sessions in view, with an explicit
