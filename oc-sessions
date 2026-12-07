@@ -66,11 +66,11 @@ STYLE_ROLES = {
     "hdr": ("accent", True, None),
     "chrome": ("chrome", None, None),
     "busy": ("accent", True, None),
-    "busy_sub": ("accent", False, None),
+    "busy_sub": ("muted", None, None),
     "stale": ("warning", None, None),
-    "stale_sub": ("warning", None, None),
+    "stale_sub": ("muted", None, None),
     "abandoned": ("danger", None, None),
-    "abandoned_sub": ("danger", None, None),
+    "abandoned_sub": ("muted", None, None),
     "idle_sub": ("muted", None, None),
     "new_sub": ("muted", None, None),
     None: ("body", None, None),
@@ -403,9 +403,9 @@ def layout(cols, rows=()):
 
 def style_of(state, sub):
     # Style tokens shared by the ANSI renderer and curses. A subagent row
-    # borrows its state's token but is marked *_sub so both renderers can
-    # make it less prominent; a BUSY subagent stays cyan but loses the bold
-    # of a primary BUSY, so it still reads as busy without shouting.
+    # borrows its state's token but is marked *_sub; every *_sub token maps
+    # to muted, so subagent rows recede uniformly while primary rows keep
+    # the semantic state colors.
     if state == "BUSY":
         return "busy_sub" if sub else "busy"
     if state == "busy?":
@@ -1057,7 +1057,8 @@ def interactive(args, theme="mono", color_on=False, window=15):
             status = state["status"]
             if not state.get("modal") and state["auto"]:
                 status += "  [auto 2s]"
-            status_attr = curses.A_REVERSE
+            # Normal background: only the cursor row inverts.
+            status_attr = style_for("body")
             stdscr.addnstr(h - 2, 0, status.ljust(c)[: c - 1], c - 1, status_attr)
             x = 0
             for keys, desc in HINT_SEGS:

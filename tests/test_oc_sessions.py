@@ -192,6 +192,45 @@ def plain(out):
     return ESC.sub(b"", out)
 
 
+def sgr_state(data, end):
+    """Active (fg, reverse, bold, italic) from SGR sequences before `end`."""
+    fg = None
+    reverse = bold = italic = False
+    for match in re.finditer(rb"\x1b\[([0-9;]*)m", data[:end]):
+        params = [int(p) for p in match.group(1).split(b";") if p] or [0]
+        i = 0
+        while i < len(params):
+            p = params[i]
+            if p == 0:
+                fg, reverse, bold, italic = None, False, False, False
+            elif p == 1:
+                bold = True
+            elif p == 3:
+                italic = True
+            elif p == 7:
+                reverse = True
+            elif p == 22:
+                bold = False
+            elif p == 23:
+                italic = False
+            elif p == 27:
+                reverse = False
+            elif p == 39:
+                fg = None
+            elif p in (38, 48):
+                mode = params[i + 1] if i + 1 < len(params) else None
+                if mode == 5:
+                    if p == 38 and i + 2 < len(params):
+                        fg = params[i + 2]
+                    i += 2
+                elif mode == 2:
+                    if p == 38:
+                        fg = tuple(params[i + 2 : i + 5])
+                    i += 4
+            i += 1
+    return fg, reverse, bold, italic
+
+
 def repaint(master, proc, rows=31, cols=100):
     """Resize the pty and deliver SIGWINCH directly (the harness runs the
     app with setsid, so the tty will not deliver it): ncurses then rewrites
@@ -720,6 +759,36 @@ class TestTable(FixtureTest):
         idx = 2 + [r["sid"] for r in rows].index("ses_G05pad")
         self.assertEqual(styles[idx], "idle_sub")
 
+    def test_all_subagent_states_use_muted_role(self):
+        for token in (
+            "busy_sub",
+            "stale_sub",
+            "abandoned_sub",
+            "idle_sub",
+            "new_sub",
+        ):
+            self.assertEqual(mod.STYLE_ROLES[token][0], "muted")
+
+    def test_subagent_rows_keep_the_parent_cue(self):
+        con = sqlite3.connect(self.db)
+        con.execute(
+            "UPDATE session_v2 SET parent_id = ? WHERE id = ?",
+            ("ses_A0idle", "ses_B1busy"),
+        )
+        con.commit()
+        con.close()
+        rows, _ = mod.fetch(None, True, 100)
+        widths = mod.layout(140, rows)
+        lines, _, _ = mod.table(rows, 0, 140, widths=widths)
+        sids = [r["sid"] for r in rows]
+        # PARENT is the 8-column field after LAST/AGE/STATE/AGENT/MODEL/DIR.
+        offset = 9 + 5 + 2 + widths["state"] + widths["agent"]
+        offset += widths["model"] + widths["dir"]
+        sub = lines[2 + sids.index("ses_B1busy")][offset : offset + 8]
+        primary = lines[2 + sids.index("ses_A0idle")][offset : offset + 8]
+        self.assertEqual(sub, mod.short("ses_A0idle"))
+        self.assertEqual(primary, "       -")
+
     def test_line_chars_fallback(self):
         ch = mod.line_chars("ascii")
         self.assertEqual((ch["h"], ch["v"], ch["tl"], ch["tr"]), ("-", "|", "+", "+"))
@@ -1135,20 +1204,30 @@ class TestColor(FixtureTest):
         self.assertIn(b"\x1b[38;5;246m", p.stdout)  # muted idle subagent row
         self.assertNotIn(b"\x1b[2m", p.stdout)
 
-    def test_busy_subagent_is_accent_without_bold(self):
+    def test_subagent_rows_are_muted_in_both_themes(self):
         con = sqlite3.connect(self.db)
-        con.execute(
-            "UPDATE session_v2 SET parent_id = ? WHERE id = ?",
-            ("ses_A0idle", "ses_B1busy"),
-        )
+        for child in ("ses_B1busy", "ses_I7clm", "ses_H6cut"):
+            con.execute(
+                "UPDATE session_v2 SET parent_id = ? WHERE id = ?",
+                ("ses_A0idle", child),
+            )
         con.commit()
         con.close()
-        p = self.run_cli(
-            "--plain", "--subagents", "--color", "always", "--theme", "dark"
-        )
-        line = next(line for line in p.stdout.splitlines() if b"ses_B1busy" in line)
-        self.assertTrue(line.startswith(b"\x1b[38;5;75m"))
-        self.assertFalse(line.startswith(b"\x1b[1;38;5;75m"))
+        for theme, index in (("dark", 246), ("light", 241)):
+            with self.subTest(theme=theme):
+                p = self.run_cli(
+                    "--plain",
+                    "--subagents",
+                    "--color",
+                    "always",
+                    "--theme",
+                    theme,
+                )
+                for sid in (b"ses_B1busy", b"ses_I7clm", b"ses_H6cut"):
+                    line = next(l for l in p.stdout.splitlines() if sid in l)
+                    self.assertTrue(
+                        line.startswith(f"\x1b[38;5;{index}m".encode()), line
+                    )
 
 
 class TestWatchLoop(FixtureTest):
@@ -1637,8 +1716,56 @@ class TestInteractive(FixtureTest):
             keys=[0.8],
             root=self.root,
         )
-        self.assertIn(b"\x1b[0;7m", out)  # reverse video: selected row/status
+        self.assertIn(b"\x1b[0;7m", out)  # reverse video: selected row only
         self.assertNotIn(b"\x1b[44m", out)  # no hard-coded blue band
+
+    def test_subagent_rows_are_muted_in_curses(self):
+        # the curses renderer has its own attr_of/style_for path; pin muted
+        # sub rows and reverse video over a muted (selected) sub row
+        con = sqlite3.connect(self.db)
+        for child in ("ses_B1busy", "ses_I7clm", "ses_H6cut"):
+            con.execute(
+                "UPDATE session_v2 SET parent_id = ? WHERE id = ?",
+                ("ses_A0idle", child),
+            )
+        con.commit()
+        con.close()
+        out, alive, _ = run_pty(
+            self.iargs("--subagents", "--color", "always", "--theme", "dark"),
+            keys=[0.8],
+            root=self.root,
+        )
+        self.assertTrue(alive)
+        # BUSY floats to the first row, so the selected row is a subagent.
+        fg, reverse, bold, italic = sgr_state(out, out.rfind(b"ses_B1busy"))
+        self.assertIsNone(fg)
+        self.assertTrue(reverse)
+        self.assertFalse(bold)
+        self.assertFalse(italic)
+        for sid in (b"ses_I7clm", b"ses_H6cut"):
+            fg, reverse, bold, italic = sgr_state(out, out.rfind(sid))
+            self.assertEqual(fg, 246)
+            self.assertFalse(reverse)
+            self.assertFalse(bold)
+            self.assertFalse(italic)
+        fg, reverse, _, _ = sgr_state(out, out.rfind(b"ses_A0idle"))
+        self.assertIsNone(fg)  # primary idle keeps the terminal default
+        self.assertFalse(reverse)
+
+    def test_status_bar_is_not_reverse_video(self):
+        # only the cursor row may invert; the status line keeps the normal
+        # background so it does not read as a second selection
+        for args in (
+            ("--color", "always", "--theme", "dark"),
+            ("--color", "never"),
+        ):
+            with self.subTest(args=args):
+                out, alive, _ = run_pty(self.iargs(*args), keys=[0.8], root=self.root)
+                self.assertTrue(alive)
+                idx = out.rfind(b"ready")
+                self.assertGreaterEqual(idx, 0, "status text not found")
+                _, reverse, _, _ = sgr_state(out, idx)
+                self.assertFalse(reverse)
 
     def test_bulk_discard_abandoned(self):
         # 'D' offers discarding abandoned sessions in view, with an explicit

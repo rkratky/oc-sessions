@@ -47,8 +47,12 @@ Interactive mode has no row limit by default. Non-interactive views (`--plain`, 
 `oc-sessions` queries the terminal background with OSC 11 and picks a dark or
 light palette. If the terminal does not answer, it uses `COLORFGBG`; if that
 is absent too, it uses monochrome bold/italic text with reverse video for the
-cursor row and status bar. Terminals with fewer than 256 colors always get the
-monochrome fallback.
+cursor row. Terminals with fewer than 256 colors always get the monochrome
+fallback.
+
+Primary sessions carry the semantic state colors: `BUSY` accent, `busy?`
+warning, `abandoned` danger. Subagent rows are uniformly muted, so the
+primary/subagent hierarchy is visible at a glance.
 
 Set `--theme dark` or `--theme light` to skip detection, or export
 `OC_THEME=dark|light` for both `oc-sessions` and `oc-agents`. `NO_COLOR` and
