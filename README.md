@@ -64,6 +64,7 @@ non-zero `FORCE_COLOR` forces color on.
 | Key                     | Action                                                                                                |
 | ----------------------- | ----------------------------------------------------------------------------------------------------- |
 | `Enter`                 | open the session in `opencode`                                                                        |
+| `/`                     | filter by session title (Esc clears, Enter opens)                                                     |
 | `d`                     | delete (asks y/n; also deletes child sessions)                                                        |
 | `i`                     | interrupt                                                                                             |
 | `m`                     | switch model (empty input cancels)                                                                    |
@@ -77,6 +78,12 @@ non-zero `FORCE_COLOR` forces color on.
 | `↑`/`↓` or `j`/`k`      | select session                                                                                        |
 | `Home`/`End` or `g`/`G` | first / last session                                                                                  |
 | PgUp/PgDn or `K`/`J`    | move one full page (the number of visible rows)                                                       |
+
+Press `/` to filter the list by session title. The status line becomes the
+input field and the list narrows as you type; auto-refresh pauses so rows do
+not move under you. `Esc` clears the filter and returns to live view, `Enter`
+opens the selected session. Up/Down arrow keys and PgUp/PgDn still move the
+selection, and Home/End jump to the ends.
 
 ## Bulk cleanup
 

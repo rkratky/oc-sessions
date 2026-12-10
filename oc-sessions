@@ -13,6 +13,7 @@
 # Model input for `m`: provider/model[#variant], e.g. openrouter/z-ai/glm-5.3-flash#max
 
 import argparse
+import codecs
 import json
 import math
 import os
@@ -25,6 +26,7 @@ import sys
 import termios
 import time
 import tty
+import unicodedata
 from datetime import datetime
 
 DB = os.path.expanduser("~/.local/share/opencode/opencode.db")
@@ -98,8 +100,7 @@ def line_chars(codec=None):
 # Help bar as (keys, description) pairs: keys render bold, descriptions dim.
 # A pair is drawn atomically so a key never appears without its description.
 HINT_SEGS = (
-    (("↑↓", "/", "jk"), " select · "),
-    (("PgUp", "/", "PgDn"), " page · "),
+    (("/",), " search · "),
     (("Enter",), " open · "),
     (("d",), " del · "),
     (("i",), " int · "),
@@ -113,12 +114,21 @@ HINT_SEGS = (
     (("D",), " del aband"),
 )
 
+# Filter mode keeps only the non-obvious keys: arrows and PgUp/PgDn are
+# obvious; Enter and Esc are the mode's two exits.
+SEARCH_HINT_SEGS = (
+    (("Home/End",), " ends · "),
+    (("Enter",), " open · "),
+    (("Esc",), " clear"),
+)
+
 # The help overlay's rows: (keys, description). Keep it complete, not clever.
 HELP = (
     ("↑/↓  j/k", "select session"),
     ("PgUp/PgDn  J/K", "move one full page"),
     ("Home/End  g/G", "first / last row"),
     ("Enter", "open in opencode"),
+    ("/", "search by title"),
     ("d", "delete session (and children)"),
     ("i", "interrupt the running turn"),
     ("m", "switch model pin"),
@@ -154,6 +164,43 @@ def tr(s, n):
     if len(s) > n:
         return s[: n - 1] + "…"
     return s
+
+
+def filter_rows(rows, query):
+    # Live title filter for the interactive search. TITLE only: session ids,
+    # agents, models, and directories are not names a user searches by.
+    q = (query or "").casefold()
+    if not q:
+        return list(rows)
+    return [r for r in rows if q in (r.get("title") or "").casefold()]
+
+
+def fit_tail(text, width):
+    # Keep the tail of `text` within `width` display columns so the search
+    # caret stays visible when the query outgrows the status line. Wide CJK
+    # characters take two columns; nonspacing/enclosing marks take none.
+    # Spacing marks (Mc) are real columns: several are wide.
+    if width <= 0:
+        return ""
+    out = []
+    used = 0
+    for ch in reversed(text):
+        if unicodedata.category(ch) in ("Mn", "Me"):
+            w = 0
+        elif unicodedata.east_asian_width(ch) in ("W", "F"):
+            w = 2
+        else:
+            w = 1
+        if used + w > width:
+            break
+        out.append(ch)
+        used += w
+    tail = "".join(reversed(out))
+    # Drop marks whose base character did not fit: a leading mark would
+    # attach itself to the trailing space of the "search: " prefix.
+    while tail and unicodedata.category(tail[0]) in ("Mn", "Me"):
+        tail = tail[1:]
+    return tail
 
 
 def model_str(model_json):
@@ -900,7 +947,10 @@ def interactive(args, theme="mono", color_on=False, window=15):
         return raw or None  # empty input cancels
 
     def main(stdscr):
-        curses.curs_set(0)
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass  # terminals without cnorm/civis support still get the table
         stdscr.keypad(True)
         pairs_ok = False
         pair = {}
@@ -940,6 +990,7 @@ def interactive(args, theme="mono", color_on=False, window=15):
             "primary": bool(args.primary and not args.subagents),
             "auto": True,
             "help": False,
+            "search": None,
             "widths": None,
             "layout_rows": [],
             "status": "ready",
@@ -978,6 +1029,7 @@ def interactive(args, theme="mono", color_on=False, window=15):
 
         def draw():
             rows, sel = state["rows"], state["sel"]
+            search = state["search"]
             stdscr.erase()
             h, c = stdscr.getmaxyx()
             if h < 8 or c < 20:
@@ -998,9 +1050,10 @@ def interactive(args, theme="mono", color_on=False, window=15):
                 if layout_rows:
                     state["widths"] = widths
             hidden_subs = False
-            if not rows and state["primary"]:
+            if not rows and state["primary"] and search is None:
                 # Cheap probe, only on empty frames: the primary filter may be
-                # hiding subagent rows rather than the DB being empty.
+                # hiding subagent rows rather than the DB being empty. Skip it
+                # while filtering: the empty frame is the query's doing.
                 try:
                     probe, _ = fetch(
                         None if state["all"] else state["window"],
@@ -1011,16 +1064,24 @@ def interactive(args, theme="mono", color_on=False, window=15):
                     hidden_subs = bool(probe)
                 except (sqlite3.Error, OSError):
                     hidden_subs = False
-            lines, styles, _ = table(
-                rows,
-                state["more"],
-                c,
-                empty_hint(
+            if search is not None:
+                hint = (
+                    f'Esc clears filter - no sessions match "{search}"'
+                    if not rows
+                    else None
+                )
+            else:
+                hint = empty_hint(
                     None if state["all"] else state["window"],
                     state["primary"],
                     tui=True,
                     hidden_subs=hidden_subs,
-                ),
+                )
+            lines, styles, _ = table(
+                rows,
+                0 if search is not None else state["more"],
+                c,
+                hint,
                 rule=glyphs["h"],
                 widths=widths,
             )
@@ -1054,14 +1115,39 @@ def interactive(args, theme="mono", color_on=False, window=15):
                     break
                 put(base + j, line, attr_of(st))
 
-            status = state["status"]
-            if not state.get("modal") and state["auto"]:
-                status += "  [auto 2s]"
             # Normal background: only the cursor row inverts.
             status_attr = style_for("body")
-            stdscr.addnstr(h - 2, 0, status.ljust(c)[: c - 1], c - 1, status_attr)
+            caret_x = None
+            if search is not None:
+                prefix = "search: "
+                suffix = "  [auto paused]" if state["auto"] else ""
+                avail = c - 1
+                if len(prefix) + len(suffix) > avail:
+                    suffix = ""
+                budget = avail - len(prefix) - len(suffix)
+                line = prefix + fit_tail(search, budget)
+                try:
+                    stdscr.addnstr(h - 2, 0, line, len(line), status_attr)
+                    _, caret_x = stdscr.getyx()
+                except curses.error:
+                    pass
+                if suffix and caret_x is not None:
+                    try:
+                        stdscr.addnstr(
+                            h - 2, caret_x, suffix, len(suffix), status_attr
+                        )
+                    except curses.error:
+                        pass
+            else:
+                status = state["status"]
+                if not state.get("modal") and state["auto"]:
+                    status += "  [auto 2s]"
+                stdscr.addnstr(
+                    h - 2, 0, status.ljust(c)[: c - 1], c - 1, status_attr
+                )
             x = 0
-            for keys, desc in HINT_SEGS:
+            hint_segs = HINT_SEGS if search is None else SEARCH_HINT_SEGS
+            for keys, desc in hint_segs:
                 text = "".join(keys) + desc
                 if x + len(text) > c - 1:
                     break  # a key+description pair that does not fit is skipped whole
@@ -1075,9 +1161,131 @@ def interactive(args, theme="mono", color_on=False, window=15):
                     x += len(desc)
                 except curses.error:
                     break  # ambiguous-width glyphs can overflow; drop the rest
+            # The caret must move after the hint bar is painted: addnstr on
+            # row h-1 would otherwise leave the cursor outside the input line.
+            if search is not None:
+                try:
+                    curses.curs_set(1)
+                except curses.error:
+                    pass
+                try:
+                    stdscr.move(h - 2, min(caret_x or 0, c - 1))
+                except curses.error:
+                    pass
+            else:
+                try:
+                    curses.curs_set(0)
+                except curses.error:
+                    pass
             if state["help"]:
                 draw_help(stdscr, glyphs, style=style_for)
             stdscr.refresh()
+
+        def search_mode(stdscr):
+            # Blocking modal loop: the outer 2 s poll is not running, so the
+            # snapshot cannot change under the cursor while the user types.
+            pool = state["rows"]
+            entry_sid = pool[state["sel"]]["sid"] if pool else None
+            query = ""
+            state["search"] = query
+            decoder = codecs.getincrementaldecoder(
+                locale.getpreferredencoding(False) or "utf-8"
+            )(errors="ignore")
+            stdscr.timeout(-1)
+
+            def selected_sid():
+                return state["rows"][state["sel"]]["sid"] if state["rows"] else None
+
+            def apply_query(q, keep_sid):
+                state["search"] = q
+                state["rows"] = filter_rows(pool, q)
+                n = len(state["rows"])
+                if not n:
+                    state["sel"] = 0
+                    state["scroll"] = 0
+                    return
+                found = False
+                if keep_sid:
+                    for i, r in enumerate(state["rows"]):
+                        if r["sid"] == keep_sid:
+                            state["sel"] = i
+                            found = True
+                            break
+                if not found:
+                    state["sel"] = 0
+                    state["scroll"] = 0
+                state["sel"] = min(state["sel"], n - 1)
+
+            def leave():
+                # Translate the filtered-list index back to a sid before the
+                # pool is restored: refetch() reads state["sel"] as a pool
+                # index and would otherwise jump to an unrelated session.
+                prev_sid = selected_sid() or entry_sid
+                state["search"] = None
+                state["rows"] = pool
+                state["sel"] = 0
+                if prev_sid:
+                    for i, r in enumerate(pool):
+                        if r["sid"] == prev_sid:
+                            state["sel"] = i
+                            break
+                if pool:
+                    state["sel"] = min(state["sel"], len(pool) - 1)
+                refetch()
+
+            while True:
+                draw()
+                k = stdscr.getch()
+                if k == -1:
+                    continue
+                if k >= 256:  # special key; bytes 0..255 are decoded below
+                    n = len(state["rows"])
+                    if k == curses.KEY_BACKSPACE:
+                        keep = selected_sid()
+                        query = query[:-1]
+                        apply_query(query, keep)
+                    elif k == curses.KEY_ENTER:
+                        if n:
+                            return state["rows"][state["sel"]]
+                    elif k == curses.KEY_RESIZE:
+                        state["scroll"] = 0
+                        state["widths"] = None
+                    elif k == curses.KEY_DOWN and n:
+                        state["sel"] = min(state["sel"] + 1, n - 1)
+                    elif k == curses.KEY_UP and n:
+                        state["sel"] = max(state["sel"] - 1, 0)
+                    elif k == curses.KEY_NPAGE and n:
+                        state["sel"] = min(
+                            state["sel"] + state.get("page", 1), n - 1
+                        )
+                    elif k == curses.KEY_PPAGE and n:
+                        state["sel"] = max(
+                            state["sel"] - state.get("page", 1), 0
+                        )
+                    elif k == curses.KEY_HOME and n:
+                        state["sel"] = 0
+                        state["scroll"] = 0
+                    elif k == curses.KEY_END and n:
+                        state["sel"] = n - 1
+                    continue
+                # getch() is byte-oriented (get_wch can stall on non-UTF-8
+                # input under LC_ALL=C); decode incrementally and drop
+                # incomplete or invalid bytes.
+                for ch in decoder.decode(bytes((k,))):
+                    if ch == "\x1b":
+                        leave()
+                        return None
+                    if ch in ("\n", "\r"):
+                        if state["rows"]:
+                            return state["rows"][state["sel"]]
+                    elif ch in ("\x7f", "\x08"):
+                        keep = selected_sid()
+                        query = query[:-1]
+                        apply_query(query, keep)
+                    elif ch.isprintable():
+                        keep = selected_sid()
+                        query += ch
+                        apply_query(query, keep)
 
         refetch()
         while True:
@@ -1103,6 +1311,10 @@ def interactive(args, theme="mono", color_on=False, window=15):
                 refetch()
             elif k in (ord("?"), ord("h")):
                 state["help"] = True
+            elif k == ord("/") and n:
+                row = search_mode(stdscr)
+                if row is not None:
+                    return row
             elif k in (curses.KEY_DOWN, ord("j")) and n:
                 state["sel"] = min(state["sel"] + 1, n - 1)
             elif k in (curses.KEY_UP, ord("k")) and n:

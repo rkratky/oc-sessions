@@ -426,6 +426,42 @@ class TestPureFunctions(FixtureTest):
         self.assertEqual(mod.resolve_limit(5, True), 5)
         self.assertEqual(mod.resolve_limit(5, False), 5)
 
+    def test_filter_rows_title_only_and_casefold(self):
+        rows = [
+            {
+                "sid": "ses_Alpha",
+                "agent": "general",
+                "model": "prov/mdl",
+                "directory": "/x/proj",
+                "title": "Busy fixture",
+            },
+            {
+                "sid": "ses_Beta",
+                "agent": "builder",
+                "model": "prov/other",
+                "directory": "/x/other",
+                "title": None,
+            },
+        ]
+        self.assertEqual(mod.filter_rows(rows, ""), rows)
+        self.assertEqual(mod.filter_rows(rows, "BUSY"), [rows[0]])
+        self.assertEqual(mod.filter_rows(rows, "fixt"), [rows[0]])
+        self.assertEqual(mod.filter_rows(rows, "zzz"), [])
+        self.assertEqual(mod.filter_rows(rows, "ses_Alpha"), [])  # TITLE only
+        self.assertEqual(mod.filter_rows(rows, "general"), [])
+        self.assertEqual(mod.filter_rows(rows, "prov/mdl"), [])
+        self.assertEqual(mod.filter_rows(rows, "proj"), [])
+
+    def test_fit_tail_display_width(self):
+        self.assertEqual(mod.fit_tail("abcdef", 3), "def")
+        self.assertEqual(mod.fit_tail("abc", 10), "abc")
+        self.assertEqual(mod.fit_tail("abc", 0), "")
+        self.assertEqual(mod.fit_tail("日本", 3), "本")
+        self.assertEqual(mod.fit_tail("日", 1), "")
+        self.assertEqual(mod.fit_tail("e\u0301x", 2), "e\u0301x")
+        self.assertEqual(mod.fit_tail("e\u0301x", 1), "x")  # no orphan accent
+        self.assertEqual(mod.fit_tail("\u302e" * 5, 4), "\u302e\u302e")  # Mc is wide
+
     def test_interactive_signature(self):
         sig = inspect.signature(mod.interactive)
         self.assertEqual(list(sig.parameters), ["args", "theme", "color_on", "window"])
@@ -1542,6 +1578,426 @@ class TestInteractive(FixtureTest):
         last_frame = plain_out[plain_out.rfind(b"LAST") :]
         self.assertIn(b"ses_B1busy", last_frame)
 
+    def test_interactive_search_filters_and_esc_restores(self):
+        out, alive, rc = run_pty(
+            self.iargs(),
+            keys=[
+                b"/old",
+                lambda m, p: repaint(m, p, cols=140),
+                0.6,
+                b"\x1b",
+                lambda m, p: repaint(m, p, cols=140),
+                0.8,
+            ],
+            root=self.root,
+            cols=140,
+        )
+        plain_out = plain(out)
+        self.assertTrue(alive, "Esc in filter mode must not quit")
+        last_search = plain_out.rfind(b"search: old")
+        self.assertGreaterEqual(last_search, 0)
+        before = plain_out[:last_search]
+        self.assertIn(b"1 shown", before)  # the filtered frame counts one row
+        self.assertIn(b"ses_F5old", before)
+        self.assertIn(b"[auto paused]", before)
+        footer = plain_out.rfind(b"1 shown", 0, last_search)
+        row = plain_out.rfind(b"ses_F5old", 0, footer)
+        self.assertGreaterEqual(row, 0)
+        self.assertNotIn(b"ses_A0idle", plain_out[row:footer])  # non-match excluded
+        after = plain_out[last_search:]
+        self.assertIn(b"ses_A0idle", after)  # the full list is back
+        self.assertIn(b"q quit", after)
+        self.assertIn(b"ready", after)
+        self.assertNotIn(b"search:", after[after.find(b"ready") :])
+
+    def test_search_esc_keeps_cursor_on_filtered_row(self):
+        out, alive, rc = run_pty(
+            self.iargs(),
+            keys=[b"/pad", 0.4, b"\x1bOB", 0.4, b"\x1b", repaint, 0.4, b"\n", 1.2],
+            root=self.root,
+        )
+        log = read_stub_log(self.stub_log)
+        self.assertEqual(len(log), 1, f"expected one launch, got {log}")
+        self.assertEqual(log[0][1], "ses_G06pad")  # second pad match: G05, G06
+
+    def test_search_pagedown_then_enter_launches_page_target(self):
+        # rows=12 -> body = 12-4-2 = 6; pad matches G05..G12
+        out, alive, rc = run_pty(
+            self.iargs(),
+            keys=[b"/pad", 0.4, b"\x1b[6~", 0.4, b"\n", 1.2],
+            root=self.root,
+            rows=12,
+        )
+        log = read_stub_log(self.stub_log)
+        self.assertEqual(len(log), 1, f"expected one launch, got {log}")
+        self.assertEqual(log[0][1], "ses_G11pad")  # index 6 from G05
+
+    def test_search_end_home_enter_launch_edges(self):
+        for moves, sid in (
+            ([b"\x1bOF"], "ses_G12pad"),
+            ([b"\x1bOF", b"\x1bOH"], "ses_G05pad"),
+        ):
+            with self.subTest(sid=sid):
+                if os.path.exists(self.stub_log):
+                    os.remove(self.stub_log)
+                keys = [b"/pad", 0.4]
+                for move in moves:
+                    keys += [move, 0.4]
+                keys += [b"\n", 1.2]
+                out, alive, rc = run_pty(self.iargs(), keys=keys, root=self.root)
+                log = read_stub_log(self.stub_log)
+                self.assertEqual(len(log), 1, f"expected one launch, got {log}")
+                self.assertEqual(log[0][1], sid)
+
+    def test_search_up_moves_selection_back(self):
+        out, alive, rc = run_pty(
+            self.iargs(),
+            keys=[
+                b"/pad",
+                0.4,
+                b"\x1bOB",
+                0.4,
+                b"\x1bOB",
+                0.4,
+                b"\x1bOA",
+                0.4,
+                b"\n",
+                1.2,
+            ],
+            root=self.root,
+        )
+        log = read_stub_log(self.stub_log)
+        self.assertEqual(len(log), 1, f"expected one launch, got {log}")
+        self.assertEqual(log[0][1], "ses_G06pad")  # Down, Down, Up -> index 1
+
+    def test_search_status_hint_and_auto_pause_marker(self):
+        out, alive, rc = run_pty(
+            self.iargs(),
+            keys=[b"/busy", lambda m, p: repaint(m, p, cols=140), 0.8],
+            root=self.root,
+            cols=140,
+        )
+        tail = plain(out)[plain(out).rfind(b"LAST") :]
+        self.assertIn(b"search: busy", tail)
+        self.assertIn(b"[auto paused]", tail)
+        self.assertNotIn(b"[auto 2s]", tail)
+        self.assertIn(b"Home/End ends", tail)
+        self.assertIn(b"Enter open", tail)
+        self.assertIn(b"Esc clear", tail)
+        self.assertNotIn(b"PgUp/PgDn", tail)
+
+    def test_search_esc_restores_normal_hint_bar(self):
+        out, alive, rc = run_pty(
+            self.iargs(),
+            keys=[
+                b"/busy",
+                0.4,
+                b"\x1b",
+                lambda m, p: repaint(m, p, cols=140),
+                0.8,
+            ],
+            root=self.root,
+            cols=140,
+        )
+        tail = plain(out)[plain(out).rfind(b"LAST") :]
+        self.assertIn(b"/ search", tail)
+        self.assertIn(b"q quit", tail)
+        self.assertNotIn(b"PgUp/PgDn", tail)
+        self.assertNotIn("↑↓/jk".encode(), tail)
+
+    def test_help_overlay_mentions_search(self):
+        out, alive, rc = run_pty(
+            self.iargs(), keys=[b"?", 0.8], root=self.root, cols=140
+        )
+        self.assertIn(b"search by title", plain(out))
+
+    def test_search_typed_action_keys_are_text(self):
+        query = b"qdimDpAra?hjkgGJK/"
+        out, alive, rc = run_pty(
+            self.iargs(),
+            keys=[b"/" + query, lambda m, p: repaint(m, p, cols=140), 0.6],
+            root=self.root,
+            cols=140,
+        )
+        tail = plain(out)[plain(out).rfind(b"LAST") :]
+        self.assertIn(b"search: " + query, tail)
+        self.assertTrue(alive)
+        self.assertEqual(read_stub_log(self.stub_log), [])
+
+    def test_search_backspace_both_bytes(self):
+        out, alive, rc = run_pty(
+            self.iargs(),
+            keys=[
+                b"/busy",
+                0.4,
+                b"\x7f",
+                repaint,
+                0.4,
+                b"\x08",
+                repaint,
+                0.4,
+                b"\x08\x08",
+                repaint,
+                0.6,
+            ],
+            root=self.root,
+        )
+        plain_out = plain(out)
+        self.assertIn(b"search: bus", plain_out)
+        self.assertIn(b"search: bu", plain_out)
+        tail = plain_out[plain_out.rfind(b"LAST") :]
+        self.assertIn(b"ses_A0idle", tail)  # empty query shows all again
+
+    def test_search_no_match_hint_and_enter_does_nothing(self):
+        out, alive, rc = run_pty(
+            self.iargs(),
+            keys=[
+                b"/zzz",
+                repaint,
+                0.6,
+                b"\n",
+                0.4,
+                b"\x1bOB",
+                0.4,
+                b"\x1b",
+                repaint,
+                0.8,
+            ],
+            root=self.root,
+        )
+        plain_out = plain(out)
+        last_search = plain_out.rfind(b"search: zzz")
+        self.assertGreaterEqual(last_search, 0)
+        start = plain_out.rfind(b"LAST", 0, last_search)
+        end = plain_out.find(b"Esc clear", last_search)
+        self.assertGreaterEqual(end, 0)
+        filtered = plain_out[start : end + len(b"Esc clear")]
+        self.assertIn(b"Esc clears filter", filtered)
+        self.assertIn(b'no sessions match "zzz"', filtered)
+        self.assertTrue(alive)
+        self.assertEqual(read_stub_log(self.stub_log), [])
+        self.assertIn(b"ses_A0idle", plain_out[plain_out.rfind(b"LAST") :])
+
+    def test_search_resize_with_no_matches(self):
+        def at(cols, rows=20):
+            return lambda m, p: repaint(m, p, rows=rows, cols=cols)
+
+        out, alive, rc = run_pty(
+            self.iargs(),
+            keys=[
+                b"/zzz",
+                0.4,
+                at(62),
+                0.6,
+                b"\x7f\x7f\x7f",
+                0.4,
+                at(62),
+                0.6,
+                at(140),
+                0.6,
+            ],
+            root=self.root,
+        )
+        plain_out = plain(out)
+        self.assertNotIn(b"Traceback", out)
+        self.assertTrue(alive)
+        self.assertIn(b"search: zzz", plain_out)
+        final_start = plain_out.rfind(b"openrouter/")
+        self.assertGreaterEqual(final_start, 0)  # 140-col relayout is wide
+        # after clearing the query at 62 cols, MODEL stayed wide: the layout
+        # came from the last real data set, not the empty filtered view
+        coords = plain_out.rfind(b"openrou", 0, final_start)
+        self.assertGreater(coords, plain_out.rfind(b"search: zzz"))
+
+    def test_search_non_utf8_input_does_not_crash_or_hang(self):
+        out, alive, rc = run_pty(
+            self.iargs(),
+            keys=[b"/\xe9busy", repaint, 0.6, b"\x1b", 0.6],
+            root=self.root,
+            extra_env={"LC_ALL": "C", "LANG": "C"},
+        )
+        self.assertNotIn(b"Traceback", out)
+        self.assertTrue(alive)
+        self.assertIn(b"search: busy", plain(out))  # invalid byte dropped
+
+    def test_search_auto_off_has_no_paused_marker(self):
+        out, alive, rc = run_pty(
+            self.iargs(),
+            keys=[
+                b"a",
+                0.4,
+                b"/busy",
+                lambda m, p: repaint(m, p, cols=140),
+                0.6,
+                b"\x1b",
+                lambda m, p: repaint(m, p, cols=140),
+                0.8,
+            ],
+            root=self.root,
+            cols=140,
+        )
+        tail = plain(out)[plain(out).rfind(b"LAST") :]
+        self.assertIn(b"auto-refresh off", tail)  # normal status after Esc
+        self.assertNotIn(b"[auto paused]", tail)
+        self.assertNotIn(b"[auto 2s]", tail)
+
+    def test_search_esc_from_no_match_keeps_entry_selection(self):
+        out, alive, rc = run_pty(
+            self.iargs(),
+            keys=[
+                b"/pad",
+                0.4,
+                b"\x1bOB",
+                0.4,
+                b"\x1b",
+                0.4,
+                b"/zzz",
+                0.4,
+                b"\x1b",
+                0.4,
+                b"\n",
+                1.2,
+            ],
+            root=self.root,
+        )
+        log = read_stub_log(self.stub_log)
+        self.assertEqual(len(log), 1, f"expected one launch, got {log}")
+        self.assertEqual(log[0][1], "ses_G06pad")
+
+    def test_search_esc_db_failure_keeps_pool(self):
+        def corrupt(_master=None, _proc=None):
+            for suffix in ("", "-wal", "-shm"):
+                try:
+                    os.remove(self.db + suffix)
+                except FileNotFoundError:
+                    pass
+            with open(self.db, "wb") as f:
+                f.write(b"this is not a database")
+
+        out, alive, rc = run_pty(
+            self.iargs(),
+            keys=[b"/busy", 0.4, corrupt, 0.5, b"\x1b", repaint, 0.8],
+            root=self.root,
+        )
+        plain_out = plain(out)
+        self.assertNotIn(b"Traceback", out)
+        self.assertTrue(alive)
+        self.assertIn(b"db read failed", plain_out)
+        self.assertIn(b"ses_B1busy", plain_out[plain_out.rfind(b"LAST") :])
+
+    def test_search_esc_survives_selected_session_deleted(self):
+        def delete_selected(_master=None, _proc=None):
+            con = sqlite3.connect(self.db)
+            con.execute(
+                "DELETE FROM session_message WHERE session_id = ?", ("ses_B1busy",)
+            )
+            con.execute("DELETE FROM session_v2 WHERE id = ?", ("ses_B1busy",))
+            con.commit()
+            con.close()
+
+        out, alive, rc = run_pty(
+            self.iargs(),
+            keys=[b"/busy", 0.4, delete_selected, 0.5, b"\x1b", repaint, 0.8],
+            root=self.root,
+        )
+        self.assertNotIn(b"Traceback", out)
+        self.assertTrue(alive)
+        self.assertIn(b"ses_A0idle", plain(out)[plain(out).rfind(b"LAST") :])
+
+    def test_search_snapshot_pauses_auto_refresh(self):
+        def insert_session(_master=None, _proc=None):
+            con = sqlite3.connect(self.db)
+            now = int(time.time() * 1000)
+            con.execute(
+                "INSERT INTO session_v2 (id, project_id, slug, directory, title,"
+                " version, agent, model, time_created, time_updated)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (
+                    "ses_NEWins",
+                    "proj_test",
+                    "slug-newins",
+                    os.path.join(self.root, "proj"),
+                    "inserted fixture",
+                    "1",
+                    "general",
+                    MODEL,
+                    now,
+                    now,
+                ),
+            )
+            con.execute(
+                "INSERT INTO session_message (id, session_id, type, seq,"
+                " time_created, time_updated, data) VALUES (?,?,?,?,?,?,?)",
+                ("msg_NEWins_1", "ses_NEWins", "idle", 1, now, now, "{}"),
+            )
+            con.commit()
+            con.close()
+
+        out, alive, rc = run_pty(
+            self.iargs(),
+            keys=[
+                b"/fixture",
+                0.5,
+                insert_session,
+                2.5,
+                repaint,
+                0.5,
+                b"\x1b",
+                2.5,
+                repaint,
+                0.8,
+            ],
+            root=self.root,
+        )
+        plain_out = plain(out)
+        filter_status = plain_out.rfind(b"search: fixture")
+        self.assertGreaterEqual(filter_status, 0)
+        self.assertIn(b"[auto paused]", plain_out[filter_status:])
+        self.assertGreaterEqual(
+            plain_out.rfind(b"7 shown", 0, filter_status), 0
+        )  # snapshot: 7 matching rows, no inserted session
+        restored_footer = plain_out.rfind(b"16 shown")
+        self.assertGreater(restored_footer, filter_status)  # refetch saw the insert
+        self.assertIn(b"[auto 2s]", plain_out[restored_footer:])
+
+    def test_search_suppresses_more_line(self):
+        out, alive, rc = run_pty(
+            self.iargs("-l", "5"), keys=[b"/pad", repaint, 0.8], root=self.root
+        )
+        tail = plain(out)[plain(out).rfind(b"LAST") :]
+        self.assertIn(b"2 shown", tail)
+        self.assertNotIn(b"more (raise -l)", tail)
+
+    def test_search_long_query_keeps_hint_bar(self):
+        out, alive, rc = run_pty(
+            self.iargs(),
+            keys=[b"/" + b"a" * 120, lambda m, p: repaint(m, p, cols=40), 0.6],
+            root=self.root,
+            cols=40,
+        )
+        self.assertNotIn(b"Traceback", out)
+        self.assertTrue(alive)
+        tail = plain(out)[plain(out).rfind(b"LAST") :]
+        self.assertIn(b"search: ", tail)
+        self.assertIn(b"Esc clear", tail)
+        self.assertIn(b"[auto paused]", tail)
+        self.assertIn(b"\x1b[30;", out)  # caret on row h-2, not the hint bar
+
+    def test_search_wide_query_narrow_terminal(self):
+        out, alive, rc = run_pty(
+            self.iargs(),
+            keys=[b"/" + "日".encode() * 20, lambda m, p: repaint(m, p, cols=40), 0.6],
+            root=self.root,
+            cols=40,
+        )
+        self.assertNotIn(b"Traceback", out)
+        self.assertTrue(alive)
+        tail = plain(out)[plain(out).rfind(b"LAST") :]
+        self.assertIn(b"search: ", tail)
+        self.assertIn(b"Esc clear", tail)  # the status line did not wrap over the hints
+        self.assertIn(b"[auto paused]", tail)
+        self.assertIn(b"\x1b[30;", out)  # caret on row h-2, not the hint bar
+
     def test_interactive_is_default_on_tty(self):
         out, alive, rc = run_pty(
             [sys.executable, SCRIPT], keys=[0.8], root=self.root, cols=140
@@ -1700,12 +2156,12 @@ class TestInteractive(FixtureTest):
         self.assertIn(b"int", plain_out)
         self.assertIn(b"del aband", plain_out)
         self.assertIn(b"? help", plain_out)
-        # at 130 columns the quit pair must still be reachable: it is ordered
-        # before the long "del aband" pair so only the latter is dropped
+        # the shortened bar fits everything, including "del aband", at 130
+        # columns; test_help_bar_never_clips_a_segment covers the dropped case
         out, alive, rc = run_pty(self.iargs(), keys=[0.8], root=self.root, cols=130)
         plain_out = plain(out)
         self.assertIn(b"q quit", plain_out)
-        self.assertNotIn(b"del aband", plain_out)
+        self.assertIn(b"del aband", plain_out)
 
     def test_selection_is_reverse_video(self):
         # the row under the interactive cursor uses reverse video, which is
@@ -1914,11 +2370,11 @@ class TestInteractive(FixtureTest):
         # a key+description pair that does not fully fit is skipped whole: the
         # old behaviour clipped "q quit" into "q q" at 120 cols, and a bare key
         # ("D") could be left without its description
-        out, alive, rc = run_pty(self.iargs(), keys=[0.8], root=self.root, cols=120)
+        out, alive, rc = run_pty(self.iargs(), keys=[0.8], root=self.root, cols=108)
         plain_out = plain(out)
         self.assertIn(b"A all", plain_out)
+        self.assertIn(b"q quit", plain_out)
         self.assertNotIn(b"del aband", plain_out)
-        self.assertNotIn(b"q q", plain_out)
         self.assertNotIn("A all · D".encode(), plain_out)
         self.assertNotIn("· D".encode(), plain_out)
 
